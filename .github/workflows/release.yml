@@ -22,8 +22,8 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
+          # macOS is paused: GitHub's hosted macOS runners never picked up our jobs.
+          # Re-add { os: macos-latest, target: aarch64-apple-darwin } and x86_64-apple-darwin when they do.
     steps:
       - uses: actions/checkout@v4
 
@@ -62,7 +62,7 @@ jobs:
   release:
     name: Publish release
     needs: build
-    # Publish what built: a stuck macOS queue must not hold back Windows and Linux.
+    # Publish what built, so one failed platform does not hold back the others.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -75,7 +75,13 @@ jobs:
         working-directory: dist
         run: sha256sum aumory-* > SHA256SUMS && cat SHA256SUMS
 
-      - name: Create release
+      # "Re-run failed jobs" adds the missing files to the existing release.
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          fi

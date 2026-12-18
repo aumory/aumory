@@ -62,6 +62,8 @@ jobs:
   release:
     name: Publish release
     needs: build
+    # Publish what built: a stuck macOS queue must not hold back Windows and Linux.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

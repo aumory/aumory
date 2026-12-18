@@ -362,7 +362,11 @@ impl AgentEngine {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<PersistedSessions>(&raw) {
                 Ok(mut saved) if !saved.items.is_empty() => {
-                    let active = saved.active.min(saved.items.len() - 1);
+                    // Every launch opens a fresh chat; earlier chats stay under /chat.
+                    if saved.items.last().is_some_and(|c| !c.messages.is_empty()) {
+                        saved.items.push(Conversation::default());
+                    }
+                    let active = saved.items.len() - 1;
                     let active_msgs = std::mem::take(&mut saved.items[active].messages);
                     let active_plan = std::mem::take(&mut saved.items[active].plan);
                     let active_cps = std::mem::take(&mut saved.items[active].checkpoints);
@@ -4147,6 +4151,8 @@ mod tests {
             ToolRegistry::with_builtins(),
         )
         .with_session_store(store_path.clone());
+        assert!(restored_engine.checkpoint_infos().await.is_empty(), "a restart opens a fresh chat");
+        restored_engine.switch_conversation(Some(0)).await.expect("earlier chats stay available");
         assert_eq!(restored_engine.checkpoint_infos().await.len(), 2);
 
         // Rewind Turn 2 -> app.txt reverts to original-v1, created.txt still exists!

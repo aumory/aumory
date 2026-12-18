@@ -1,6 +1,13 @@
-# Aumory
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/lockup.svg">
+    <img src="assets/logo/lockup-black.svg" alt="aumory" width="360">
+  </picture>
+</p>
 
-Open-source AI coding agent for your terminal. Fast, lightweight, built in Rust.
+<p align="center">Open-source AI coding agent for your terminal. Fast, lightweight, built in Rust.</p>
+
+<p align="center"><a href="https://aumory.com">aumory.com</a> · <a href="https://aumory.com/docs.html">Docs</a> · <a href="https://github.com/aumory/aumory/releases">Releases</a></p>
 
 - Works with many model providers: OpenAI-compatible APIs (NVIDIA NIM, OpenRouter, Groq, and more), Anthropic, and local models through Ollama.
 - Reads, edits, and runs code in your project. Risky actions ask for your approval first.

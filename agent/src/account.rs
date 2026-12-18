@@ -14,6 +14,8 @@ use std::{
 };
 
 pub const API: &str = "https://api.aumory.com";
+/// Web app where users sign in and control their devices.
+pub const APP: &str = "https://app.aumory.com";
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 static SESSION: OnceLock<Session> = OnceLock::new();
 static EXPIRED: AtomicBool = AtomicBool::new(false);
@@ -130,10 +132,7 @@ impl Session {
                 if !valid_id(&init.short_code) {
                     return;
                 }
-                let url = format!(
-                    "https://aumory.com/?pair_code={}&edition=aumory",
-                    init.short_code
-                );
+                let url = format!("{APP}/?pair_code={}&edition=aumory", init.short_code);
                 println!("Google ile giriş yapın ve bu bilgisayarı onaylayın.\n{url}");
                 if let Ok(qr) = crate::tui::render_qr_ascii(&url) {
                     println!("{qr}");

@@ -20,7 +20,7 @@ use crossterm::terminal::{
 use crossterm::ExecutableCommand;
 use qrcode::QrCode;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -726,7 +726,10 @@ impl TuiState {
                     self.plan = plan.clone();
                     self.estimated_context_tokens = *estimated_tokens;
                     self.auto_scroll = true;
-                    self.push_system(format!("Chat {}  {}", active + 1, titles.get(*active).cloned().unwrap_or_default()));
+                    // An empty chat shows the welcome screen instead of a "Chat N" header.
+                    if !messages.is_empty() {
+                        self.push_system(format!("Chat {}  {}", active + 1, titles.get(*active).cloned().unwrap_or_default()));
+                    }
                     for m in messages {
                         if m.content.is_empty() { continue; }
                         self.entries.push(match m.role {
@@ -1890,46 +1893,174 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn build_transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
+/// 5x7 pixel glyphs for the "aumory" wordmark (rows 5-6 hold the descender).
+/// Same bitmap as the website hero.
+const WORDMARK: [[&str; 7]; 6] = [
+    [".###.", "....#", ".####", "#...#", ".####", ".....", "....."],
+    ["#...#", "#...#", "#...#", "#..##", ".##.#", ".....", "....."],
+    ["##.#.", "#.#.#", "#.#.#", "#.#.#", "#.#.#", ".....", "....."],
+    [".###.", "#...#", "#...#", "#...#", ".###.", ".....", "....."],
+    ["#.##.", "##..#", "#....", "#....", "#....", ".....", "....."],
+    ["#...#", "#...#", "#...#", ".####", "....#", "#...#", ".###."],
+];
 
-    if !state.busy && state.entries.is_empty() && state.thinking_buf.is_empty() && state.content_buf.is_empty() {
+/// Wordmark bitmap: 0 empty, 1 ink, 2 cursor block.
+fn wordmark_bitmap() -> Vec<Vec<u8>> {
+    (0..7)
+        .map(|r| {
+            let mut row: Vec<u8> = Vec::new();
+            for glyph in &WORDMARK {
+                row.extend(glyph[r].bytes().map(|b| u8::from(b == b'#')));
+                row.push(0);
+            }
+            row.extend([if r < 5 { 2 } else { 0 }; 3]);
+            row
+        })
+        .collect()
+}
+
+/// The logo mark: a pixel creature whose face is a prompt `>` and a cursor.
+const LOGO_MARK: [&str; 14] = [
+    "...########...",
+    ".############.",
+    "##############",
+    "##############",
+    "##..##########",
+    "###..#####..##",
+    "####..####..##",
+    "#####..###..##",
+    "####..####..##",
+    "###..#####..##",
+    "##..##########",
+    "##############",
+    ".############.",
+    "..###....###..",
+];
+
+/// Unlit pixels of the dot-matrix wordmark.
+const PIXEL_OFF: Color = Color::Rgb(0x27, 0x28, 0x2c);
+
+/// A block of art: its width in cells and its rows.
+type Art = (usize, Vec<Vec<Span<'static>>>);
+
+fn pixel_color(v: u8) -> Color {
+    match v {
+        1 => TEXT_MAIN,
+        2 => OK_SAGE,
+        _ => PIXEL_OFF,
+    }
+}
+
+/// Dot matrix like the website. Each pixel is `cols` cells of `▆` (the empty
+/// top quarter is the gap between rows), followed by a gap column when `gap`.
+/// Unlit pixels are drawn dim so the grid stays visible.
+fn dot_matrix(bmp: &[Vec<u8>], cols: usize, gap: bool) -> Art {
+    let w = bmp[0].len();
+    let rows = bmp
+        .iter()
+        .map(|row| {
+            let mut spans = Vec::with_capacity(w * 2);
+            for (x, &v) in row.iter().enumerate() {
+                if gap && x > 0 {
+                    spans.push(Span::raw(" "));
+                }
+                spans.push(Span::styled("▆".repeat(cols), Style::default().fg(pixel_color(v))));
+            }
+            spans
+        })
+        .collect();
+    (w * cols + if gap { w - 1 } else { 0 }, rows)
+}
+/// Solid pixels, two per cell vertically; 0 stays transparent.
+fn half_blocks(bmp: &[Vec<u8>]) -> Art {
+    let w = bmp[0].len();
+    let color = |v: u8| if v == 2 { OK_SAGE } else { TEXT_MAIN };
+    let rows = (0..bmp.len())
+        .step_by(2)
+        .map(|r| {
+            (0..w)
+                .map(|c| match (bmp[r][c], bmp.get(r + 1).map_or(0, |row| row[c])) {
+                    (0, 0) => Span::raw(" "),
+                    (t, 0) => Span::styled("▀", Style::default().fg(color(t))),
+                    (0, b) => Span::styled("▄", Style::default().fg(color(b))),
+                    (t, b) if t == b => Span::styled("█", Style::default().fg(color(t))),
+                    (t, b) => Span::styled("▀", Style::default().fg(color(t)).bg(color(b))),
+                })
+                .collect()
+        })
+        .collect();
+    (w, rows)
+}
+
+fn mark_bitmap() -> Vec<Vec<u8>> {
+    LOGO_MARK.iter().map(|r| r.bytes().map(|b| u8::from(b == b'#')).collect()).collect()
+}
+
+/// Logo and wordmark sized to fit: side by side, stacked, wordmark only, or text.
+fn welcome_art(width: u16, height: u16) -> Vec<Line<'static>> {
+    let (w, h) = (usize::from(width), usize::from(height));
+    let mark = half_blocks(&mark_bitmap());
+    let bmp = wordmark_bitmap();
+    // Largest dot matrix that fits, else solid half blocks.
+    let word = if w >= 39 * 3 + 2 && h >= 10 {
+        dot_matrix(&bmp, 2, true)
+    } else if w >= 39 * 2 + 2 && h >= 10 {
+        dot_matrix(&bmp, 2, false)
+    } else {
+        half_blocks(&bmp)
+    };
+    let (mh, wh) = (mark.1.len(), word.1.len());
+    let gap = 5;
+    let pad = |spans: &[Span<'static>], width: usize| -> Vec<Span<'static>> {
+        let mut v = spans.to_vec();
+        let used: usize = v.iter().map(|s| s.content.chars().count()).sum();
+        v.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+        v
+    };
+    if w >= mark.0 + gap + word.0 + 2 && h >= mh.max(wh) + 3 {
+        let rows = mh.max(wh);
+        let (mo, wo) = ((rows - mh) / 2, (rows - wh) / 2);
+        return (0..rows)
+            .map(|y| {
+                let mut spans = pad(y.checked_sub(mo).and_then(|i| mark.1.get(i)).map_or(&[][..], |r| r.as_slice()), mark.0);
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.extend(pad(y.checked_sub(wo).and_then(|i| word.1.get(i)).map_or(&[][..], |r| r.as_slice()), word.0));
+                Line::from(spans)
+            })
+            .collect();
+    }
+    let rows = |art: &Art| art.1.iter().map(|r| Line::from(pad(r, art.0))).collect::<Vec<_>>();
+    if w >= word.0 + 2 && h >= mh + 1 + wh + 3 {
+        let mut lines = rows(&mark);
         lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled(
-                "  codeagent ",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("| ", Style::default().fg(TEXT_DIM)),
-            Span::styled(state.model.clone(), Style::default().fg(ACCENT)),
-            Span::styled(format!(" ({})", state.provider), Style::default().fg(TEXT_DIM)),
-        ]));
-        lines.push(Line::from(Span::styled(
-            format!("  workspace  {}", state.workspace),
-            Style::default().fg(TEXT_SUB),
-        )));
-        if let Some(ref portal) = state.local_portal_url {
-            lines.push(Line::from(vec![
-                Span::styled("  portal     ", Style::default().fg(TEXT_DIM)),
-                Span::styled(portal.clone(), Style::default().fg(TEXT_SUB)),
-                Span::styled("  (browser login & QR)", Style::default().fg(TEXT_DIM)),
-            ]));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("  Ctrl+P ", Style::default().fg(ACCENT)),
-            Span::styled("connect provider   ", Style::default().fg(TEXT_SUB)),
-            Span::styled("Ctrl+M ", Style::default().fg(ACCENT)),
-            Span::styled("select live model   ", Style::default().fg(TEXT_SUB)),
-            Span::styled("/ ", Style::default().fg(ACCENT)),
-            Span::styled("commands", Style::default().fg(TEXT_SUB)),
-        ]));
-        lines.push(Line::from(Span::styled(
-            "  Shift+Tab effort  |  Alt+M build/plan/focus  |  click Düşünme to fold  |  Ctrl+O tools  |  Shift+Enter newline  |  Esc cancel",
-            Style::default().fg(TEXT_DIM),
-        )));
+        lines.extend(rows(&word));
         return lines;
     }
+    if w >= word.0 + 2 && h >= wh + 2 {
+        return rows(&word);
+    }
+    vec![Line::from(Span::styled("aumory", Style::default().fg(TEXT_MAIN).add_modifier(Modifier::BOLD)))]
+}
+
+fn is_welcome(state: &TuiState) -> bool {
+    !state.busy && state.entries.is_empty() && state.thinking_buf.is_empty() && state.content_buf.is_empty()
+}
+
+/// Centered splash shown until the first message: the logo and wordmark.
+fn draw_welcome(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
+    let mut lines = welcome_art(area.width, area.height);
+    if let Some(ref portal) = state.local_portal_url {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(portal.clone(), Style::default().fg(TEXT_DIM))));
+    }
+    let h = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area.height);
+    let top = area.y + (area.height - h) / 2;
+    let rect = Rect { y: top, height: h, ..area };
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
+}
+
+fn build_transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
 
     for entry in &state.entries {
         match entry {
@@ -2316,6 +2447,9 @@ fn draw_ui<B: ratatui::backend::Backend>(
             .split(area);
 
         // 1. Open conversation viewport with accurate wrapped line scroll math
+        if is_welcome(state) {
+            draw_welcome(frame, state, chunks[0]);
+        }
         let lines = build_transcript_lines(state);
         let transcript_para = Paragraph::new(lines).wrap(Wrap { trim: false });
         let total_wrapped = transcript_para.line_count(chunks[0].width);
@@ -6256,6 +6390,29 @@ mod tests {
     }
 
     #[test]
+    fn welcome_logo_is_centered_and_leaves_after_the_first_message() {
+        const MARK_ROW: &str = "██████████████";
+        for (w, h, dots) in [(120u16, 40u16, true), (60, 24, false)] {
+            let mut state = TuiState::new();
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            draw_ui(&mut terminal, &mut state).unwrap();
+            let row = state.screen_rows.iter().position(|r| r.contains(MARK_ROW)).unwrap_or_else(|| panic!("{w}x{h}: logo drawn"));
+            assert!(row > 0, "{w}x{h}: logo is not stuck to the top");
+            assert_eq!(state.screen_rows.iter().any(|r| r.contains("▆▆ ▆▆ ▆▆")), dots, "{w}x{h}: dot-matrix wordmark when it fits");
+            let line = &state.screen_rows[row];
+            let len = line.chars().count();
+            let (left, right) = (len - line.trim_start().chars().count(), len - line.trim_end().chars().count());
+            assert!(left.abs_diff(right) <= 2, "{w}x{h}: centered, got {left} vs {right}");
+
+            state.entries.push(TranscriptEntry::User("hello".into()));
+            draw_ui(&mut terminal, &mut state).unwrap();
+            assert!(!state.screen_rows.iter().any(|r| r.contains(MARK_ROW) || r.contains("▆▆")), "{w}x{h}: gone after a message");
+        }
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(20, 8)).unwrap();
+        draw_ui(&mut terminal, &mut TuiState::new()).expect("tiny terminals still draw");
+    }
+
+    #[test]
     fn mouse_selection_copies_reading_order_text() {
         let rows = vec!["first line   ".to_string(), "second line".to_string(), "third".to_string()];
         let (a, b) = (Position::new(6, 0), Position::new(5, 1));
@@ -6268,7 +6425,7 @@ mod tests {
     fn qr_modal_fits_or_falls_back_to_the_code() {
         for (w, h) in [(40u16, 12u16), (100, 40)] {
             let mut state = TuiState::new();
-            state.modal = Some(ActiveModal::QrPair { code: "KQC9-YWJ3".into(), payload: "https://aumory.com/?pair_code=KQC9-YWJ3".into() });
+            state.modal = Some(ActiveModal::QrPair { code: "KQC9-YWJ3".into(), payload: "https://app.aumory.com/?pair_code=KQC9-YWJ3".into() });
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
             draw_ui(&mut terminal, &mut state).unwrap();
             let screen = state.screen_rows.join("\n");

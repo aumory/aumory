@@ -651,7 +651,7 @@ hr{border:0;border-top:1px solid var(--border);margin:18px 0}#qr-box{margin-top:
 <script>
 const $=id=>document.getElementById(id);
 function setMsg(t,ok){$('msg').textContent=t;$('msg').className='msg'+(ok?' ok':'');}
-function openDash(){window.open('https://aumory.com','_blank','noopener');}
+function openDash(){window.open('https://app.aumory.com','_blank','noopener');}
 async function poll(){
   try{const r=await fetch('/local/status');const s=await r.json();
     const p=$('status-pill');

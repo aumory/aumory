@@ -1,0 +1,26 @@
+# Rust build output
+/target/
+/user-edition/dist/
+
+# Not part of the open-source release
+/backend/
+/web/
+/android/
+/orooto-site/
+/PLAN.md
+*.zip
+
+# Local data and secrets
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+.codeagent/
+.aumory/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

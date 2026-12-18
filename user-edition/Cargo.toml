@@ -1,0 +1,17 @@
+[package]
+name = "aumory"
+version.workspace = true
+edition.workspace = true
+publish = false
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "aumory"
+path = "main.rs"
+
+[dependencies]
+agent = { path = "../agent" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }

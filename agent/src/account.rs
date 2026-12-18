@@ -112,6 +112,15 @@ impl Receipt {
     }
 }
 
+/// The server refused the device token (as opposed to a network failure).
+fn is_rejected(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            .is_some_and(|s| s == reqwest::StatusCode::UNAUTHORIZED || s == reqwest::StatusCode::FORBIDDEN)
+    })
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
@@ -127,35 +136,49 @@ pub struct Session {
 impl Session {
     pub async fn start(workspace: &Path, login: bool) -> Result<&'static Self> {
         ensure!(required(), "User profile is not initialized");
-        let creds = if login || !DeviceCredentials::default_path()?.exists() {
-            crate::remote::pair_init_and_poll(API, workspace, |init| {
-                if !valid_id(&init.short_code) {
-                    return;
-                }
-                let url = format!("{APP}/?pair_code={}&edition=aumory", init.short_code);
-                println!("Google ile giriş yapın ve bu bilgisayarı onaylayın.\n{url}");
-                if let Ok(qr) = crate::tui::render_qr_ascii(&url) {
-                    println!("{qr}");
-                }
-                crate::remote::open_browser(&url);
-            })
-            .await?
-        } else {
-            DeviceCredentials::load().context("Use aumory login to pair this device again")?
-        };
-        ensure!(
-            creds.server_url == API && valid_id(&creds.device_id),
-            "Invalid device. Run aumory login"
-        );
+        const UNVERIFIED: &str = "Google oturumu doğrulanamadı. Bağlantıyı kontrol edin veya aumory login kullanın";
+        let path = DeviceCredentials::default_path()?;
+        if !login && path.exists() {
+            // A stored device the server no longer accepts (revoked, expired or
+            // paired elsewhere) falls through to a fresh sign-in instead of exiting.
+            let stored = DeviceCredentials::load().ok().filter(|c| c.server_url == API && valid_id(&c.device_id));
+            match stored {
+                Some(creds) => match Self::open(creds).await {
+                    Ok(session) => return Ok(SESSION.get_or_init(|| session)),
+                    Err(err) if !is_rejected(&err) => return Err(err.context(UNVERIFIED)),
+                    Err(_) => {}
+                },
+                None => {}
+            }
+            println!("Bu cihazın oturumu sona ermiş. Yeniden giriş yapın.");
+            let _ = std::fs::remove_file(&path);
+        }
+        let creds = crate::remote::pair_init_and_poll(API, workspace, |init| {
+            if !valid_id(&init.short_code) {
+                return;
+            }
+            let url = format!("{APP}/?pair_code={}&edition=aumory", init.short_code);
+            println!("Google ile giriş yapın ve bu bilgisayarı onaylayın.\n{url}");
+            if let Ok(qr) = crate::tui::render_qr_ascii(&url) {
+                println!("{qr}");
+            }
+            crate::remote::open_browser(&url);
+        })
+        .await?;
+        ensure!(creds.server_url == API && valid_id(&creds.device_id), "Invalid device. Run aumory login");
+        let session = Self::open(creds).await.context(UNVERIFIED)?;
+        Ok(SESSION.get_or_init(|| session))
+    }
+
+    /// Verify the device with a first heartbeat and persist its credentials.
+    async fn open(creds: DeviceCredentials) -> Result<Self> {
         let mut session = Self::new(creds)?;
-        let receipt = session.beat(0).await.context(
-            "Google oturumu doğrulanamadı. Bağlantıyı kontrol edin veya aumory login kullanın",
-        )?;
+        let receipt = session.beat(0).await?;
         receipt.refresh(None);
         session.id = receipt.session_id;
         session.user_id = receipt.user_id;
         session.creds.save()?;
-        Ok(SESSION.get_or_init(|| session))
+        Ok(session)
     }
 
     fn new(creds: DeviceCredentials) -> Result<Self> {
@@ -294,6 +317,25 @@ mod tests {
         reply.auth_provider = "local".into();
         assert!(reply.validate("this").is_err());
         assert!(!valid_id("../sessions/logout"));
+    }
+
+    #[tokio::test]
+    async fn rejected_device_is_told_apart_from_network_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        });
+        let rejected: anyhow::Error = reqwest::get(format!("http://{addr}/")).await.unwrap().error_for_status().unwrap_err().into();
+        assert!(is_rejected(&rejected.context("heartbeat")));
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let offline: anyhow::Error = reqwest::get(format!("http://{closed}/")).await.unwrap_err().into();
+        assert!(!is_rejected(&offline), "no server: a network error, not a revoked device");
     }
 
     #[test]

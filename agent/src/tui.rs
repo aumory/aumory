@@ -370,10 +370,10 @@ pub fn format_tool_label(name: &str, args_preview: &str) -> (String, String) {
         "read_skill" => ("skill".into(), parsed.as_ref().and_then(|a| a["name"].as_str()).unwrap_or_default().into()),
         n if n.starts_with("mcp__") => ("mcp".into(), n[5..].replace("__", " / ")),
         "update_plan" => ("plan".to_string(), "updating execution checklist".to_string()),
-        "memory" | "agent_run" | "agent_control" | "focus" => {
+        "memory" | "agent_run" | "agent_control" | "focus" | "mcp" | "skill" => {
             let field = |k: &str| parsed.as_ref().and_then(|v| v.get(k)).map(|v| v.as_str().map_or(v.to_string(), str::to_string));
             let verb = if name.starts_with("agent_") { "agent" } else { name };
-            let parts: Vec<String> = ["action", "name", "kind", "query", "id"].iter().filter_map(|k| field(k)).collect();
+            let parts: Vec<String> = ["action", "name", "kind", "query", "id", "source"].iter().filter_map(|k| field(k)).collect();
             (verb.to_string(), if parts.is_empty() { "run".into() } else { parts.join(" · ") })
         }
         other => (other.to_string(), args_preview.to_string()),

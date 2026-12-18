@@ -278,6 +278,8 @@ impl AgentEngine {
         tools.register(Arc::new(crate::subagents::AgentControlTool));
         tools.register(Arc::new(crate::memory::MemoryTool));
         tools.register(Arc::new(crate::history::HistoryTool));
+        tools.register(Arc::new(crate::extensions::McpTool));
+        tools.register(Arc::new(crate::extensions::SkillTool));
         tools.register(Arc::new(crate::focus::FocusTool));
         let mut raw_engine = AgentEngine::new(workspace.clone(), cfg, provider, tools);
         // Per user: in the user edition home_dir() is the account's own directory.
@@ -2676,12 +2678,122 @@ impl AgentEngine {
                 }
                 reply
             }
+            crate::extensions::MCP_TOOL if self.agent_id.is_none() => self.run_mcp_tool(args).await,
+            crate::extensions::SKILL_TOOL if self.agent_id.is_none() => self.run_skill_tool(args).await,
+            crate::extensions::MCP_TOOL | crate::extensions::SKILL_TOOL => Err("only the main agent can install MCP servers and skills".into()),
             _ => return None,
         };
         Some(Ok(match reply {
             Ok(output) => ToolOutcome { ok: true, summary: output.lines().next().unwrap_or_default().chars().take(120).collect(), output, diff: None },
             Err(err) => ToolOutcome { ok: false, summary: "rejected".into(), output: err, diff: None },
         }))
+    }
+
+    /// `mcp`: add (connect first, save only on success), remove or list servers.
+    async fn run_mcp_tool(&self, args: &serde_json::Value) -> Result<String, String> {
+        use crate::extensions::{self as ext, Scope};
+        use crate::mcp::McpClient;
+        use shared::McpTransport;
+        let home = AppConfig::home_dir().map_err(|e| e.to_string())?;
+        let store = crate::config::AuthStore::auth_path().map_err(|e| e.to_string())?;
+        let file = |scope: Scope| scope.dir(&home, &self.workspace).join("mcp.json");
+        match args["action"].as_str().unwrap_or_default() {
+            "list" => Ok(ext::describe_servers(&self.refresh_mcp(false).await)),
+            "remove" => {
+                let name = args["name"].as_str().unwrap_or_default().trim();
+                let mut removed = false;
+                for scope in [Scope::Project, Scope::Global] {
+                    removed |= ext::remove_server(&file(scope), name)?;
+                }
+                if !removed {
+                    return Err(format!("No MCP server named `{name}`."));
+                }
+                ext::set_secret_headers(&store, name, None)?;
+                self.refresh_mcp(true).await;
+                Ok(format!("Removed MCP server `{name}` and its stored token."))
+            }
+            "add" => {
+                let add = ext::parse_mcp_add(args)?;
+                let name = add.config.name.clone();
+                let previous = ext::set_secret_headers(&store, &name, Some(&add.headers))?;
+                let trial = match add.config.transport {
+                    McpTransport::Stdio => McpClient::connect_stdio(&add.config).await,
+                    _ => McpClient::connect_http(&add.config).await,
+                };
+                let tools = match trial {
+                    Ok(client) => {
+                        let names = client.tool_names();
+                        client.shutdown().await;
+                        names
+                    }
+                    Err(err) => {
+                        ext::restore_secret(&store, &name, previous);
+                        let text = err.to_string();
+                        let hint = if text.contains("401") || text.contains("403") { "The server refused access: it needs a `token` (or auth `headers`)." } else { "Check the url, command or token." };
+                        return Err(format!("Could not connect to `{name}`: {text}. Nothing was saved. {hint}"));
+                    }
+                };
+                let path = file(add.scope);
+                let replaced = ext::upsert_server(&path, add.config)?;
+                self.refresh_mcp(true).await;
+                let listed = if tools.is_empty() { "no tools".to_string() } else { tools.join(", ") };
+                Ok(format!(
+                    "{} MCP server `{name}` ({} scope, {}). {} tools, available now: {listed}",
+                    if replaced { "Updated" } else { "Connected" },
+                    add.scope.label(),
+                    path.display(),
+                    tools.len()
+                ))
+            }
+            other => Err(format!("Unknown mcp action `{other}`; use add, remove or list.")),
+        }
+    }
+
+    /// `skill`: install from a link (whole folder for GitHub), remove or list.
+    async fn run_skill_tool(&self, args: &serde_json::Value) -> Result<String, String> {
+        use crate::extensions::{self as ext, Scope};
+        let home = AppConfig::home_dir().map_err(|e| e.to_string())?;
+        let global = Scope::Global.dir(&home, &self.workspace).join("skills");
+        let project = Scope::Project.dir(&home, &self.workspace).join("skills");
+        let name = args["name"].as_str().map(str::trim).filter(|n| !n.is_empty());
+        match args["action"].as_str().unwrap_or_default() {
+            "list" => {
+                let skills = crate::skills::SkillManager::discover(&global, Some(&project)).map_err(|e| e.to_string())?.list();
+                if skills.is_empty() {
+                    return Ok("No skills installed.".into());
+                }
+                Ok(skills.iter().map(|s| format!("- {}{}: {}", s.name, if s.enabled { "" } else { " (disabled)" }, s.description)).collect::<Vec<_>>().join("\n"))
+            }
+            "remove" => {
+                let name = name.ok_or("give the skill `name`")?;
+                let manager = crate::skills::SkillManager::discover(&global, Some(&project)).map_err(|e| e.to_string())?;
+                match manager.remove(name).map_err(|e| e.to_string())? {
+                    true => Ok(format!("Removed skill `{name}`.")),
+                    false => Err(format!("No skill named `{name}`.")),
+                }
+            }
+            "install" => {
+                let source = args["source"].as_str().unwrap_or_default();
+                let scope = match args["scope"].as_str() {
+                    Some("project") => Scope::Project,
+                    _ => Scope::Global,
+                };
+                let files = ext::fetch_skill(&ext::parse_skill_source(source)?).await?;
+                let target = if scope == Scope::Project { &project } else { &global };
+                let replace = args["replace"].as_bool().unwrap_or(false);
+                let (dir, skill) = ext::write_skill(target, name, &files, replace)?;
+                let extra: Vec<String> = files.iter().skip(1).map(|(p, _)| p.to_string_lossy().replace('\\', "/")).collect();
+                Ok(format!(
+                    "Installed skill `{}` ({} scope) to {}: {}{}. Load it with read_skill.",
+                    skill.info.name,
+                    scope.label(),
+                    dir.display(),
+                    skill.info.description,
+                    if extra.is_empty() { String::new() } else { format!(" Files: {}", extra.join(", ")) }
+                ))
+            }
+            other => Err(format!("Unknown skill action `{other}`; use install, remove or list.")),
+        }
     }
 
     /// `history`: find earlier chats, read matching parts, or ask about one.
@@ -2947,7 +3059,7 @@ fn preview_tool_args(raw: &str) -> String {
                 matches!(
                     key.as_str(),
                     "command" | "path" | "cwd" | "pattern" | "name" | "start_line" | "end_line"
-                        | "action" | "kind" | "id" | "query"
+                        | "action" | "kind" | "id" | "query" | "source"
                 )
             });
             serde_json::Value::Object(args).to_string()
@@ -3801,6 +3913,8 @@ mod tests {
         let mut tools = ToolRegistry::with_builtins();
         tools.register(Arc::new(crate::memory::MemoryTool));
         tools.register(Arc::new(crate::history::HistoryTool));
+        tools.register(Arc::new(crate::extensions::McpTool));
+        tools.register(Arc::new(crate::extensions::SkillTool));
         let mut engine = AgentEngine::new(ws.clone(), AppConfig::default(), provider.clone(), tools);
         let dir = ws.join("home");
         engine.memory = Arc::new(crate::memory::MemoryStore::open(Some(dir.join("memory.json"))));

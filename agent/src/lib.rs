@@ -4,6 +4,7 @@ pub mod account;
 pub mod clipboard;
 pub mod config;
 pub mod engine;
+pub mod extensions;
 pub mod focus;
 pub mod history;
 pub mod mcp;

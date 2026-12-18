@@ -16,6 +16,20 @@ use shared::McpTransport;
 use crate::tools::{Tool, ToolContext, ToolRegistry};
 use crate::types::{AgentError, ToolOutcome};
 
+/// Key-store entry holding a server's secret HTTP headers as a JSON object.
+/// Secrets live in `auth.json`, never in `mcp.json`, so project configs can be shared.
+pub fn auth_key(server: &str) -> String {
+    format!("mcp:{server}")
+}
+
+fn stored_headers(server: &str) -> Vec<(String, String)> {
+    crate::config::AuthStore::load()
+        .get(&auth_key(server))
+        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(raw).ok())
+        .map(|map| map.into_iter().collect())
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -193,6 +207,8 @@ pub struct McpClient {
     transport: tokio::sync::Mutex<Transport>,
     http: reqwest::Client,
     next_id: AtomicU64,
+    /// Secret HTTP headers (bearer token, API keys) from the key store.
+    auth_headers: Vec<(String, String)>,
 }
 
 impl McpClient {
@@ -208,7 +224,16 @@ impl McpClient {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let mut child = cmd.spawn()?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            // `npx`, `uvx` and friends are .cmd shims on Windows; let cmd.exe resolve them.
+            #[cfg(windows)]
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => tokio::process::Command::new("cmd")
+                .arg("/C").arg(command).args(&config.args).envs(&config.env)
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null()).kill_on_drop(true).spawn()?,
+            Err(e) => return Err(e.into()),
+        };
         let stdout = child.stdout.take().ok_or_else(|| AgentError::Tool("Missing MCP stdout".into()))?;
         let client = Self {
             config: config.clone(),
@@ -216,6 +241,7 @@ impl McpClient {
             transport: tokio::sync::Mutex::new(Transport::Stdio(Box::new(child), tokio::io::BufReader::new(stdout))),
             http: reqwest::Client::new(),
             next_id: AtomicU64::new(1),
+            auth_headers: Vec::new(),
         };
         client.initialize().await?;
         client.list_tools().await?;
@@ -236,6 +262,7 @@ impl McpClient {
             transport: tokio::sync::Mutex::new(Transport::Http(None)),
             http,
             next_id: AtomicU64::new(1),
+            auth_headers: stored_headers(&config.name),
         };
         // Perform handshake eagerly so the caller sees connection errors.
         let _ = url;
@@ -436,6 +463,7 @@ impl McpClient {
         if let Some(var) = &self.config.bearer_token_env {
             if let Ok(key) = std::env::var(var) { request = request.bearer_auth(key); }
         }
+        for (name, value) in &self.auth_headers { request = request.header(name, value); }
         let response = request.send().await?.error_for_status()?;
         if let Some(id) = response.headers().get("Mcp-Session-Id") { *session = Some(id.clone()); }
         Ok(response)

@@ -51,6 +51,8 @@ The installer puts a single binary in `~/.aumory/bin` and adds it to your `PATH`
 | `/compact`, `/context`, `/export` | Manage the context window and export the chat |
 | `/mcp`, `/skills` | Manage MCP servers and skills |
 
+You can also ask the agent to install things for you, for example "connect this MCP server: https://example.com/mcp, token …" or "install this skill: https://github.com/owner/repo/tree/main/skills/pdf". It connects the server first and saves it only if it answers; tokens go to the key store, not to `mcp.json`. Skills from GitHub are installed with their scripts and references. Both ask for your approval and work right away.
+
 Settings and sessions live in `~/.codeagent/` (global) and `<project>/.codeagent/` (per project). Markdown files in `.codeagent/prompts/` become `/template-name` commands. Only install MCP servers and skills you trust.
 
 ## Build from source

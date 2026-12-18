@@ -99,13 +99,37 @@ impl ToolRegistry {
     }
 }
 
+/// Relative paths of the files in a skill folder (a few levels deep).
+fn skill_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if path.strip_prefix(root).map_or(0, |p| p.components().count()) < 4 {
+                skill_files(root, &path, out);
+            }
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+        if out.len() >= 100 {
+            return;
+        }
+    }
+}
+
 struct ReadSkill;
 
 impl Tool for ReadSkill {
     fn name(&self) -> &str { "read_skill" }
-    fn description(&self) -> &str { "Read the instructions for an enabled skill by its exact name." }
+    fn description(&self) -> &str {
+        "Read the instructions for an enabled skill by its exact name. Pass `file` to read one of the skill's own \
+         files (scripts, references) listed at the end of its instructions."
+    }
     fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]})
+        serde_json::json!({"type":"object","properties":{
+            "name":{"type":"string"},
+            "file":{"type":"string","description":"Path inside the skill folder, e.g. references/api.md"}
+        },"required":["name"]})
     }
     fn is_mutating(&self) -> bool { false }
     fn execute<'a>(&'a self, args: serde_json::Value, ctx: ToolContext)
@@ -115,7 +139,31 @@ impl Tool for ReadSkill {
             let global = crate::config::AppConfig::home_dir()?.join(".codeagent/skills");
             let project = ctx.workspace.join(".codeagent/skills");
             let skills = crate::skills::SkillManager::discover(&global, Some(&project))?;
-            let output = skills.get_body(name).ok_or_else(|| AgentError::Tool("Unknown or disabled skill".into()))?;
+            let unknown = || AgentError::Tool("Unknown or disabled skill".into());
+            let body = skills.get_body(name).ok_or_else(unknown)?;
+            let info = skills.list().into_iter().find(|s| s.name == name).ok_or_else(unknown)?;
+            let folder = Path::new(&info.path).parent().map(Path::to_path_buf).ok_or_else(unknown)?;
+            let output = match args["file"].as_str().filter(|f| !f.trim().is_empty()) {
+                // Skill files sit outside the workspace, so read them here, inside the skill folder only.
+                Some(file) => {
+                    let rel = Path::new(file);
+                    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                        return Err(AgentError::Tool("file must be a path inside the skill folder".into()));
+                    }
+                    std::fs::read_to_string(folder.join(rel)).map_err(|e| AgentError::Tool(format!("{file}: {e}")))?
+                }
+                None => {
+                    let mut files = Vec::new();
+                    skill_files(&folder, &folder, &mut files);
+                    files.retain(|f| f != "SKILL.md");
+                    files.sort();
+                    if files.is_empty() {
+                        body
+                    } else {
+                        format!("{body}\n\nSkill folder: {}\nFiles (read with `file`): {}", folder.display(), files.join(", "))
+                    }
+                }
+            };
             Ok(ToolOutcome { ok: true, summary: format!("Read skill {name}"), output, diff: None })
         })
     }

@@ -151,8 +151,48 @@ pub struct AppConfig {
     pub agent_mode: AgentMode,
     #[serde(default = "default_true")]
     pub auto_compact: bool,
+    /// Araç davranışları (`[tools]` tablosu).
+    #[serde(default)]
+    pub tools: ToolSettings,
     pub providers: Vec<ProviderTemplate>,
     pub models: Vec<ModelInfo>,
+}
+
+/// Araçların kullanıcı tarafından ayarlanabilen davranışları.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolSettings {
+    /// "auto" (modele göre), "patch" (apply_patch) veya "replace" (edit_file/multi_edit).
+    pub edit_tool: String,
+    /// Web araması: "auto", "native", "brave", "tavily", "exa", "searxng", "duckduckgo" veya "off".
+    pub web_search: String,
+    /// SearXNG gibi kendi barındırılan arama sunucusunun adresi.
+    pub web_search_url: String,
+    /// web_fetch yerel ağ adreslerine (localhost, 192.168.x) erişebilir mi.
+    pub allow_private_hosts: bool,
+    /// Düzenlemeden sonra projenin biçimlendiricisi çalıştırılsın mı.
+    pub format_on_edit: bool,
+    /// Düzenlemeden sonra dil sunucusu teşhisleri modele verilsin mi.
+    pub diagnostics: bool,
+    /// Tur bitince çalıştırılacak bildirim komutu (olay JSON'u son argüman olarak eklenir).
+    pub notify: Vec<String>,
+    /// Araç çıktısının modele giden en fazla token sayısı (yaklaşık).
+    pub max_output_tokens: usize,
+}
+
+impl Default for ToolSettings {
+    fn default() -> Self {
+        Self {
+            edit_tool: "auto".into(),
+            web_search: "auto".into(),
+            web_search_url: String::new(),
+            allow_private_hosts: false,
+            format_on_edit: true,
+            diagnostics: true,
+            notify: Vec::new(),
+            max_output_tokens: 10_000,
+        }
+    }
 }
 
 fn builtin_providers() -> Vec<ProviderTemplate> {
@@ -203,6 +243,7 @@ impl Default for AppConfig {
             permission_mode: PermissionMode::Ask,
             agent_mode: AgentMode::Build,
             auto_compact: true,
+            tools: ToolSettings::default(),
             providers: builtin_providers(),
             // Models are fetched live from connected providers (never hardcoded).
             models: Vec::new(),

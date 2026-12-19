@@ -31,10 +31,15 @@ fn default_server_url() -> String {
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
+    /// Görevi etkileşimsiz çalıştır ve son cevabı yazdır (`exec` kısa yolu).
+    #[arg(short = 'p', long = "print", global = false)]
+    print: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run a task non-interactively (final answer on stdout; --json for JSONL events; --mode rpc for a JSON protocol)
+    Exec(agent::headless::ExecArgs),
     /// Run the agent (default)
     Run {
         #[arg(long, default_value = ".")]
@@ -80,6 +85,25 @@ enum Commands {
     },
     /// Show config
     Config,
+    /// Update to the latest release (or --version vX.Y.Z)
+    Update {
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Check installation, config, provider and tool health
+    Doctor {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Print a shell completion script (bash, zsh, fish, powershell, elvish)
+    Completion { shell: clap_complete::Shell },
+    /// Trust this project (enables its hooks, custom tools and MCP servers); --revoke to distrust
+    Trust {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        revoke: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -110,7 +134,39 @@ enum SkillAction {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
+    if let Some(prompt) = cli.print.clone() {
+        let args = agent::headless::ExecArgs::from_prompt(prompt);
+        let code = tokio::runtime::Runtime::new()?.block_on(agent::headless::run(args));
+        std::process::exit(code);
+    }
+
     match cli.command {
+        Some(Commands::Update { version }) => {
+            let rt = tokio::runtime::Runtime::new()?;
+            match rt.block_on(agent::update::run_update(version)) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("update failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Commands::Doctor { workspace }) => {
+            let rt = tokio::runtime::Runtime::new()?;
+            println!("{}", rt.block_on(agent::update::doctor(&workspace)));
+        }
+        Some(Commands::Completion { shell }) => {
+            use clap::CommandFactory;
+            clap_complete::generate(shell, &mut Cli::command(), "aumory", &mut std::io::stdout());
+        }
+        Some(Commands::Trust { workspace, revoke }) => {
+            agent::trust::set(&workspace, !revoke).map_err(|e| anyhow::anyhow!(e))?;
+            println!("{} is now {}.", workspace.canonicalize().unwrap_or(workspace.clone()).display(), if revoke { "untrusted" } else { "trusted" });
+        }
+        Some(Commands::Exec(args)) => {
+            let code = tokio::runtime::Runtime::new()?.block_on(agent::headless::run(args));
+            std::process::exit(code);
+        }
         Some(Commands::Run {
             workspace,
             plain,
@@ -417,6 +473,8 @@ fn run_cmd(
         };
 
         supervisor.abort();
+        // Arka planda bırakılan süreçler ajanla birlikte kapanır.
+        agent::tools::process::stop_all().await;
         ui_res
     })?;
 

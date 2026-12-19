@@ -93,6 +93,11 @@ pub fn to_messages(messages: &[AgentMessage]) -> Vec<Value> {
             MessageRole::User => {
                 flush_pending(&mut out, &mut pending_user);
                 push_user_text(&mut out, &m.content);
+                if !m.images.is_empty() {
+                    if let Some(arr) = out.last_mut().and_then(|v| v.get_mut("content")).and_then(Value::as_array_mut) {
+                        arr.extend(m.images.iter().map(image_block));
+                    }
+                }
             }
             MessageRole::Assistant => {
                 flush_pending(&mut out, &mut pending_user);
@@ -115,6 +120,15 @@ pub fn to_messages(messages: &[AgentMessage]) -> Vec<Value> {
                 }
                 out.push(json!({"role": "assistant", "content": blocks}));
             }
+            MessageRole::Tool if !m.images.is_empty() => {
+                let mut content = vec![json!({"type": "text", "text": m.content})];
+                content.extend(m.images.iter().map(image_block));
+                pending_user.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "content": content,
+                }));
+            }
             MessageRole::Tool => pending_user.push(json!({
                 "type": "tool_result",
                 "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
@@ -124,6 +138,10 @@ pub fn to_messages(messages: &[AgentMessage]) -> Vec<Value> {
     }
     flush_pending(&mut out, &mut pending_user);
     out
+}
+
+fn image_block(img: &crate::types::Attachment) -> Value {
+    json!({"type": "image", "source": {"type": "base64", "media_type": img.mime, "data": img.data_b64}})
 }
 
 fn flush_pending(out: &mut Vec<Value>, pending: &mut Vec<Value>) {

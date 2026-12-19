@@ -105,7 +105,7 @@ fn powershell_script(command: &str) -> String {
     )
 }
 
-fn build_command(command: &str) -> tokio::process::Command {
+pub(crate) fn build_command(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
         let mut cmd = tokio::process::Command::new("powershell.exe");

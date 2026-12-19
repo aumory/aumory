@@ -236,6 +236,8 @@ where
 
 /// Shared state used by the remote bridge command dispatcher.
 struct BridgeContext {
+    /// Röle kimlik bilgileri: bağlı hesap listesini sunucudan çekmek için.
+    creds: std::sync::RwLock<Option<DeviceCredentials>>,
     engine: Arc<AgentEngine>,
     workspace: PathBuf,
     events_tx: broadcast::Sender<AgentEvent>,
@@ -262,6 +264,7 @@ impl BridgeContext {
             });
         let mcp_config_path = home.join(".codeagent").join("mcp.json");
         Self {
+            creds: std::sync::RwLock::new(None),
             engine,
             workspace,
             events_tx,
@@ -319,6 +322,15 @@ impl BridgeContext {
         }
     }
 
+    /// Web sitesinde bağlanan hesapları çekip ajana uygular.
+    async fn refresh_connectors(&self) {
+        let Some(creds) = self.creds.read().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+        match fetch_connectors(&creds).await {
+            Ok(list) => self.engine.set_connectors(&list, &creds.device_token).await,
+            Err(err) => debug!(error = %err, "connector list unavailable"),
+        }
+    }
+
     async fn broadcast_snapshot(&self) {
         let snap = self.build_state_snapshot().await;
         let _ = self.events_tx.send(snap);
@@ -361,6 +373,7 @@ pub async fn run_remote_bridge_with_status(
     status_tx: Option<watch::Sender<bool>>,
 ) {
     let ctx = Arc::new(BridgeContext::new(engine, workspace, events_tx));
+    *ctx.creds.write().unwrap_or_else(|e| e.into_inner()) = Some(creds.clone());
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let ws_url = build_agent_ws_url(&creds.server_url);
     let mut backoff = Duration::from_secs(1);
@@ -378,6 +391,9 @@ pub async fn run_remote_bridge_with_status(
                     let _ = st.send(true);
                 }
                 let connected_at = tokio::time::Instant::now();
+                // Bağlı hesaplar her bağlantıda tazelenir (web'de yapılan değişiklikler).
+                let refresher = Arc::clone(&ctx);
+                tokio::spawn(async move { refresher.refresh_connectors().await });
                 if let Err(err) = run_connected_session(ws_stream, Arc::clone(&ctx)).await {
                     warn!(error = %err, "relay session ended with error");
                 }
@@ -775,6 +791,42 @@ where
     Ok(())
 }
 
+/// `GET {sunucu}/api/connectors/runtime`: bu cihazın kullanabileceği bağlı hesaplar.
+async fn fetch_connectors(creds: &DeviceCredentials) -> Result<Vec<crate::engine::RuntimeConnector>, AgentError> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        connectors: Vec<crate::engine::RuntimeConnector>,
+    }
+    let url = format!("{}/api/connectors/runtime", creds.server_url.trim_end_matches('/'));
+    let reply = reqwest::Client::new()
+        .get(url)
+        .header("X-Device-Token", &creds.device_token)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| AgentError::Provider(e.to_string()))?
+        .error_for_status()
+        .map_err(|e| AgentError::Provider(e.to_string()))?
+        .json::<Reply>()
+        .await
+        .map_err(|e| AgentError::Provider(e.to_string()))?;
+    Ok(reply.connectors)
+}
+
+/// Röle olmadan aynı istemci protokolünü konuşan yerel köprü (stdin/stdout
+/// RPC modu ve editör entegrasyonları bunu kullanır).
+pub struct LocalBridge(Arc<BridgeContext>);
+
+impl LocalBridge {
+    pub fn new(engine: Arc<AgentEngine>, workspace: PathBuf, events_tx: broadcast::Sender<AgentEvent>) -> Self {
+        Self(Arc::new(BridgeContext::new(engine, workspace, events_tx)))
+    }
+
+    pub async fn handle(&self, msg: ClientMessage) {
+        handle_client_message(Arc::clone(&self.0), msg).await;
+    }
+}
+
 async fn handle_client_message(ctx: Arc<BridgeContext>, msg: ClientMessage) {
     match msg {
         ClientMessage::SendPrompt { session_id, text } => {
@@ -791,6 +843,29 @@ async fn handle_client_message(ctx: Arc<BridgeContext>, msg: ClientMessage) {
                 // The engine publishes turn errors to every connected client.
                 let _ = ctx.engine.run_turn(&session_id, &expanded).await;
             });
+        }
+
+        ClientMessage::RefreshConnectors => {
+            ctx.refresh_connectors().await;
+            ctx.broadcast_snapshot().await;
+        }
+
+        ClientMessage::AgentSettingsRequest => {
+            let _ = ctx.events_tx.send(ctx.engine.agent_settings().await);
+        }
+
+        ClientMessage::UpdateToolSettings { settings } => {
+            if let Err(err) = ctx.engine.update_tool_settings(settings).await {
+                ctx.emit_error(err.to_string());
+            }
+            let _ = ctx.events_tx.send(ctx.engine.agent_settings().await);
+        }
+
+        ClientMessage::SetProjectTrust { trusted } => {
+            if let Err(err) = crate::trust::set(&ctx.workspace, trusted) {
+                ctx.emit_error(err);
+            }
+            let _ = ctx.events_tx.send(ctx.engine.agent_settings().await);
         }
 
         ClientMessage::CancelTurn { .. } => {

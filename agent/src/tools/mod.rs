@@ -1,7 +1,11 @@
 //! Tool trait, registry, workspace path guard and unified diff helper.
 
 pub mod fs;
+pub mod media;
+pub mod patch;
+pub mod process;
 pub mod shell;
+pub mod web;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -59,9 +63,17 @@ impl ToolRegistry {
         registry.register(Arc::new(fs::ReadFile));
         registry.register(Arc::new(fs::WriteFile));
         registry.register(Arc::new(fs::EditFile));
+        registry.register(Arc::new(fs::MultiEdit));
+        registry.register(Arc::new(patch::ApplyPatch));
         registry.register(Arc::new(fs::ListDir));
-        registry.register(Arc::new(fs::SearchFiles));
+        registry.register(Arc::new(fs::Grep));
+        registry.register(Arc::new(fs::Glob));
         registry.register(Arc::new(shell::RunShell));
+        registry.register(Arc::new(process::ExecCommand));
+        registry.register(Arc::new(process::WriteStdin));
+        registry.register(Arc::new(media::ViewImage));
+        registry.register(Arc::new(web::WebFetch));
+        registry.register(Arc::new(web::WebSearch));
         registry.register(Arc::new(UpdatePlan));
         registry.register(Arc::new(ReadSkill));
         registry
@@ -69,6 +81,11 @@ impl ToolRegistry {
 
     pub fn clear_mcp(&mut self) {
         self.tools.retain(|name, _| !name.starts_with("mcp__"));
+    }
+
+    /// Yalnızca koşulu sağlayan araçları tutar.
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.tools.retain(|name, _| keep(name));
     }
 
     pub fn unregister(&mut self, name: &str) {
@@ -97,6 +114,48 @@ impl ToolRegistry {
         specs.sort_by(|a, b| a.name.cmp(&b.name));
         specs
     }
+}
+
+/// Dosya değiştiren araçlar: motor bunlar için önizleme, geri alma anlık
+/// görüntüsü ve dosya kilidi hazırlar.
+pub const EDIT_TOOLS: [&str; 4] = ["write_file", "edit_file", "multi_edit", "apply_patch"];
+
+pub fn is_edit_tool(name: &str) -> bool {
+    EDIT_TOOLS.contains(&name)
+}
+
+/// Bir düzenleme aracının yapacağı değişiklikleri diske dokunmadan hesaplar.
+pub fn plan_file_edits(workspace: &Path, name: &str, args: &serde_json::Value) -> Option<Result<Vec<patch::PlannedEdit>, AgentError>> {
+    Some(match name {
+        "write_file" => fs::plan_write(workspace, args),
+        "edit_file" => fs::plan_edit(workspace, args),
+        "multi_edit" => fs::plan_multi_edit(workspace, args),
+        "apply_patch" => patch::plan_patch(workspace, args),
+        _ => return None,
+    })
+}
+
+/// Bir düzenleme aracının dokunacağı yollar (plan kurulamasa bile argümanlardan).
+pub fn edit_paths(name: &str, args: &serde_json::Value) -> Vec<String> {
+    match name {
+        "apply_patch" => patch::patch_paths(args),
+        _ if is_edit_tool(name) => args.get("path").and_then(serde_json::Value::as_str).map(str::to_string).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Model ailesine göre hangi düzenleme aracının gösterileceği.
+/// GPT ailesi modeller yama biçimiyle, diğerleri metin değiştirme ile daha başarılı.
+/// `preference`: "patch", "replace" veya "auto".
+pub fn hidden_edit_tools(model: &str, preference: &str) -> &'static [&'static str] {
+    let m = model.to_ascii_lowercase();
+    let patch_family = ["gpt-", "codex", "o3", "o4"].iter().any(|k| m.contains(k));
+    let use_patch = match preference {
+        "patch" => true,
+        "replace" => false,
+        _ => patch_family,
+    };
+    if use_patch { &["edit_file", "multi_edit"] } else { &["apply_patch"] }
 }
 
 /// Relative paths of the files in a skill folder (a few levels deep).
@@ -169,7 +228,7 @@ impl Tool for ReadSkill {
     }
 }
 
-/// Built-in live step-by-step execution plan tracker (inspired by Codex/OpenCode/Pi).
+/// Built-in live step-by-step execution plan tracker.
 pub struct UpdatePlan;
 
 impl Tool for UpdatePlan {
@@ -379,6 +438,20 @@ fn canonicalize_nearest_ancestor(path: &Path) -> Result<PathBuf, AgentError> {
     }
 }
 
+/// Uzun metni baştan ve sondan koruyarak `max_chars` sınırına indirir;
+/// derleyici hatası gibi sondaki bilgiler kaybolmaz.
+pub fn truncate_middle(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let head = max_chars / 3;
+    let tail = max_chars - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(total - tail).collect();
+    format!("{start}\n\n… [{} characters omitted] …\n\n{end}", total - head - tail)
+}
+
 /// Myers diff avoids allocating a quadratic matrix for large source files.
 pub fn make_unified_diff(path: &str, old: &str, new: &str) -> String {
     let diff = similar::TextDiff::configure()
@@ -470,15 +543,28 @@ mod tests {
             "read_file",
             "write_file",
             "edit_file",
+            "multi_edit",
+            "apply_patch",
             "list_dir",
-            "search_files",
+            "grep",
+            "glob",
             "run_shell",
+            "exec_command",
+            "write_stdin",
             "update_plan",
         ] {
             assert!(registry.get(name).is_some(), "missing tool {name}");
         }
         let specs = registry.specs();
-        assert_eq!(specs.len(), 8);
-        assert_eq!(specs[0].name, "edit_file"); // sorted by name
+        assert_eq!(specs.len(), 16);
+        assert_eq!(specs[0].name, "apply_patch"); // sorted by name
+    }
+
+    #[test]
+    fn edit_tool_choice_follows_model_family() {
+        assert_eq!(hidden_edit_tools("gpt-5.5", "auto"), &["edit_file", "multi_edit"]);
+        assert_eq!(hidden_edit_tools("claude-sonnet-5-5", "auto"), &["apply_patch"]);
+        assert_eq!(hidden_edit_tools("claude-sonnet-5-5", "patch"), &["edit_file", "multi_edit"]);
+        assert_eq!(edit_paths("apply_patch", &serde_json::json!({"patch": "*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n-x\n+y\n*** End Patch"})), vec!["a.rs", "b.rs"]);
     }
 }

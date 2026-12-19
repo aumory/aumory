@@ -59,33 +59,10 @@ fn scan(workspace: &Path) -> std::sync::Arc<Vec<String>> {
             return list.clone();
         }
     }
-    let mut out = Vec::new();
-    walk(workspace, workspace, &mut out);
-    let list = std::sync::Arc::new(out);
+    // Öneriler de aramayla aynı gitignore kurallarına uyar.
+    let list = std::sync::Arc::new(crate::tools::fs::workspace_entries(workspace, SCAN_LIMIT));
     cache.insert(workspace.to_path_buf(), (Instant::now(), list.clone()));
     list
-}
-
-fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
-    let Ok(read) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<_> = read
-        .filter_map(Result::ok)
-        .filter(|e| !IGNORED.contains(&e.file_name().to_string_lossy().as_ref()))
-        .collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        if out.len() >= SCAN_LIMIT {
-            return;
-        }
-        let path = entry.path();
-        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            out.push(format!("{rel}/"));
-            walk(root, &path, out);
-        } else {
-            out.push(rel);
-        }
-    }
 }
 
 /// Higher is better: exact name > name prefix > name substring > path

@@ -39,10 +39,24 @@ impl OpenAiCompat {
         if let Some(sys) = req.system.as_deref().filter(|s| !s.is_empty()) {
             messages.push(json!({"role": "system", "content": sys}));
         }
+        // Araç sonucu görselleri araç mesajı içinde taşınamaz; ardışık araç
+        // mesajları bitince tek bir kullanıcı mesajıyla eklenir.
+        let mut tool_images: Vec<serde_json::Value> = Vec::new();
+        let image_part = |img: &crate::types::Attachment| json!({"type": "image_url", "image_url": {"url": img.data_url()}});
         for m in &req.messages {
+            if m.role != MessageRole::Tool && !tool_images.is_empty() {
+                let mut parts = vec![json!({"type": "text", "text": "Images returned by the tool calls above:"})];
+                parts.append(&mut tool_images);
+                messages.push(json!({"role": "user", "content": parts}));
+            }
             match m.role {
                 MessageRole::System => {
                     messages.push(json!({"role": "system", "content": m.content}));
+                }
+                MessageRole::User if !m.images.is_empty() => {
+                    let mut parts = vec![json!({"type": "text", "text": m.content})];
+                    parts.extend(m.images.iter().map(image_part));
+                    messages.push(json!({"role": "user", "content": parts}));
                 }
                 MessageRole::User => {
                     messages.push(json!({"role": "user", "content": m.content}));
@@ -65,12 +79,20 @@ impl OpenAiCompat {
                     }
                     messages.push(msg);
                 }
-                MessageRole::Tool => messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
-                    "content": m.content,
-                })),
+                MessageRole::Tool => {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
+                        "content": m.content,
+                    }));
+                    tool_images.extend(m.images.iter().map(image_part));
+                }
             }
+        }
+        if !tool_images.is_empty() {
+            let mut parts = vec![json!({"type": "text", "text": "Images returned by the tool calls above:"})];
+            parts.append(&mut tool_images);
+            messages.push(json!({"role": "user", "content": parts}));
         }
 
         let mut body = json!({
@@ -414,6 +436,36 @@ impl ThinkTagFilter {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn images_follow_all_tool_results() {
+        use crate::types::{AgentMessage, Attachment, ToolCall};
+        let img = Attachment { name: "a.png".into(), mime: "image/png".into(), data_b64: "AAAA".into(), width: 1, height: 1 };
+        let mut first = AgentMessage::tool_result("1", "ok");
+        first.images = vec![img.clone()];
+        let req = crate::provider::CompletionRequest {
+            model: "gpt-5".into(),
+            max_output_tokens: 100,
+            system: None,
+            messages: vec![
+                AgentMessage::user_with_images("look", vec![img]),
+                AgentMessage::assistant("", vec![
+                    ToolCall { id: "1".into(), name: "view_image".into(), arguments: "{}".into() },
+                    ToolCall { id: "2".into(), name: "read_file".into(), arguments: "{}".into() },
+                ]),
+                first,
+                AgentMessage::tool_result("2", "text"),
+            ],
+            tools: vec![],
+            effort: shared::ThinkingLevel::Off,
+            temperature: None,
+        };
+        let body = OpenAiCompat::build_request(&req);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "user"]);
+    }
     use super::*;
     use crate::provider::CompletionRequest;
     use crate::types::{AgentMessage, ToolCall, ToolSpec};

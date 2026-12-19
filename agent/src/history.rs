@@ -60,8 +60,9 @@ pub fn summarize(messages: &[AgentMessage], plan: &[PlanStep]) -> ChatSummary {
         .unwrap_or_default();
     for m in messages {
         for call in &m.tool_calls {
-            if matches!(call.name.as_str(), "write_file" | "edit_file") {
-                if let Some(path) = serde_json::from_str::<serde_json::Value>(&call.arguments).ok().and_then(|a| a["path"].as_str().map(str::to_string)) {
+            if crate::tools::is_edit_tool(&call.name) {
+                let args = serde_json::from_str::<serde_json::Value>(&call.arguments).unwrap_or_default();
+                for path in crate::tools::edit_paths(&call.name, &args) {
                     if !s.files.contains(&path) {
                         s.files.push(path);
                     }

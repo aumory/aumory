@@ -16,6 +16,12 @@ enum Action {
     Run,
     Login,
     Logout,
+    /// En son sürüme güncelle.
+    Update,
+    /// Kurulum ve ayar sağlığını denetle.
+    Doctor,
+    /// Bu projeye güven (hook, özel araç ve proje MCP sunucuları çalışır).
+    Trust,
 }
 
 #[derive(Parser)]
@@ -29,9 +35,54 @@ struct Cli {
     plain: bool,
 }
 
+/// `aumory exec ...` ve `aumory -p "..."`: etkileşimsiz çalıştırma.
+#[derive(Parser)]
+struct ExecCli {
+    #[command(flatten)]
+    args: agent::headless::ExecArgs,
+}
+
+async fn exec(args: agent::headless::ExecArgs) -> Result<()> {
+    let workspace = args.workspace.canonicalize()?;
+    let session = Session::start(&workspace, false).await?;
+    let code = agent::headless::run(args).await;
+    session.end().await;
+    std::process::exit(code);
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let raw: Vec<String> = std::env::args().collect();
+    match raw.get(1).map(String::as_str) {
+        Some("exec") => {
+            account::enable()?;
+            let parsed = ExecCli::parse_from(std::iter::once("aumory exec".to_string()).chain(raw[2..].iter().cloned()));
+            return exec(parsed.args).await;
+        }
+        Some("-p" | "--print") => {
+            account::enable()?;
+            let prompt = raw.get(2).cloned().unwrap_or_default();
+            return exec(agent::headless::ExecArgs::from_prompt(prompt)).await;
+        }
+        _ => {}
+    }
     let cli = Cli::parse();
+    match cli.action {
+        Action::Update => {
+            println!("{}", agent::update::run_update(None).await.map_err(|e| anyhow::anyhow!(e))?);
+            return Ok(());
+        }
+        Action::Doctor => {
+            println!("{}", agent::update::doctor(&cli.workspace).await);
+            return Ok(());
+        }
+        Action::Trust => {
+            agent::trust::set(&cli.workspace, true).map_err(|e| anyhow::anyhow!(e))?;
+            println!("Bu proje artık güvenilir.");
+            return Ok(());
+        }
+        _ => {}
+    }
     account::enable()?;
     if matches!(cli.action, Action::Logout) {
         Session::logout().await?;

@@ -27,7 +27,7 @@ pub enum ThinkingLevel {
     Xhigh,
 }
 
-/// Codex-style permission gate modes for tool execution.
+/// Permission gate modes for tool execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
@@ -426,6 +426,14 @@ pub struct TurnCheckpointInfo {
 pub enum ClientMessage {
     /// Start an agent turn with a user prompt.
     SendPrompt { session_id: String, text: String },
+    /// Ajanın araç ayarlarını, proje güvenini ve hook listesini iste.
+    AgentSettingsRequest,
+    /// Web sitesinde bağlı hesaplar değişti: ajan listeyi sunucudan yeniden çeksin.
+    RefreshConnectors,
+    /// Araç ayarlarını (`[tools]`) kısmen güncelle; yalnızca verilen alanlar değişir.
+    UpdateToolSettings { settings: serde_json::Value },
+    /// Çalışma klasörünü güvenilir / güvenilmez işaretle.
+    SetProjectTrust { trusted: bool },
     /// Cancel the currently running turn.
     CancelTurn { session_id: String },
     /// Resolve a pending approval request.
@@ -762,6 +770,15 @@ pub enum AgentEvent {
         detail: String,
     },
     ErrorEvent { message: String },
+    /// Ajan ayarları: araç ayarları, proje güveni, hook'lar ve talimat dosyaları.
+    AgentSettings {
+        tools: serde_json::Value,
+        trusted: bool,
+        has_project_automation: bool,
+        hooks: Vec<String>,
+        instruction_files: Vec<String>,
+        version: String,
+    },
     Notification { id: String, title: String, body: String },
 }
 

@@ -23,7 +23,7 @@ use crate::provider::{
     classify_retryable_error, sanitize_messages_for_provider, CompletionRequest, Provider,
 };
 use crate::tools::{
-    make_unified_diff, parse_plan_steps, plan_checklist, plan_has_open_steps, plan_summary,
+    parse_plan_steps, plan_checklist, plan_has_open_steps, plan_summary,
     resolve_workspace_path, ToolContext, ToolRegistry,
 };
 use crate::types::{
@@ -209,6 +209,10 @@ const DENIED_NOTE: &str = "Permission denied: the user did not allow this call, 
 
 pub struct AgentEngine {
     workspace: PathBuf,
+    /// Komut satırından (--append-system-prompt) gelen ek talimatlar.
+    extra_instructions: std::sync::Mutex<String>,
+    /// Web sitesinden bağlanan hesaplar (yalnızca bellekte MCP sunucusu olarak).
+    connectors: std::sync::Mutex<Vec<crate::mcp::McpServerConfig>>,
     session_path: Option<PathBuf>,
     conversations: tokio::sync::Mutex<Conversations>,
     config: RwLock<AppConfig>,
@@ -281,6 +285,11 @@ impl AgentEngine {
         tools.register(Arc::new(crate::extensions::McpTool));
         tools.register(Arc::new(crate::extensions::SkillTool));
         tools.register(Arc::new(crate::focus::FocusTool));
+        for custom in crate::hooks::load_custom_tools(&workspace) {
+            if tools.get(crate::tools::Tool::name(&custom)).is_none() {
+                tools.register(Arc::new(custom));
+            }
+        }
         let mut raw_engine = AgentEngine::new(workspace.clone(), cfg, provider, tools);
         // Per user: in the user edition home_dir() is the account's own directory.
         raw_engine.memory = Arc::new(crate::memory::MemoryStore::open(
@@ -312,6 +321,8 @@ impl AgentEngine {
             conversations: tokio::sync::Mutex::new(Conversations {
                 active: 0, items: vec![Conversation::default()],
             }),
+            extra_instructions: Default::default(),
+            connectors: Default::default(),
             config: RwLock::new(config),
             provider: RwLock::new(provider),
             tools: RwLock::new(tools),
@@ -476,6 +487,77 @@ impl AgentEngine {
         }
     }
 
+    /// Web sitesinden bağlanan hesapları uygular. Her biri backend'deki MCP
+    /// vekiline gider; hesabın token'ı hiçbir zaman bu bilgisayara gelmez.
+    pub async fn set_connectors(&self, list: &[RuntimeConnector], device_token: &str) {
+        let configs: Vec<crate::mcp::McpServerConfig> = list
+            .iter()
+            .filter_map(|c| {
+                let name = connector_server_name(&c.id)?;
+                crate::mcp::set_runtime_headers(&name, vec![("X-Device-Token".into(), device_token.to_string())]);
+                serde_json::from_value(serde_json::json!({
+                    "name": name, "transport": "http", "url": c.url, "enabled": true,
+                    "description": format!("{} (connected on aumory.com) · {}", c.name, c.description),
+                    "timeout_secs": 120,
+                }))
+                .ok()
+            })
+            .collect();
+        let changed = {
+            let mut current = self.connectors.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *current != configs;
+            for old in current.iter().filter(|o| !configs.iter().any(|n| n.name == o.name)) {
+                crate::mcp::set_runtime_headers(&old.name, Vec::new());
+            }
+            *current = configs;
+            changed
+        };
+        if changed {
+            self.refresh_mcp(true).await;
+        }
+    }
+
+    /// Bağlı hesapların adları (sistem promptu için).
+    pub fn connector_names(&self) -> Vec<String> {
+        self.connectors.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|c| c.name.clone()).collect()
+    }
+
+    /// Uzak istemcilerin ayarlar sayfası için ajan ayarları.
+    pub async fn agent_settings(&self) -> AgentEvent {
+        let tools = serde_json::to_value(&self.config.read().await.tools).unwrap_or_default();
+        let hooks = crate::hooks::Hooks::load(&self.workspace).describe();
+        AgentEvent::AgentSettings {
+            tools,
+            trusted: crate::trust::is_trusted(&self.workspace),
+            has_project_automation: crate::trust::has_project_automation(&self.workspace),
+            hooks: if hooks.starts_with("No hooks") { Vec::new() } else { hooks.lines().map(str::to_string).collect() },
+            instruction_files: crate::prompt::instruction_files(&self.workspace)
+                .iter()
+                .map(|p| p.strip_prefix(&self.workspace).unwrap_or(p).display().to_string().replace('\\', "/"))
+                .collect(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    /// `[tools]` ayarlarını kısmen günceller ve kaydeder. Bilinmeyen alan veya
+    /// yanlış tür reddedilir.
+    pub async fn update_tool_settings(&self, patch: serde_json::Value) -> Result<(), AgentError> {
+        let serde_json::Value::Object(changes) = patch else {
+            return Err(AgentError::Config("tool settings must be an object".into()));
+        };
+        let mut config = self.config.write().await;
+        let mut current = serde_json::to_value(&config.tools)?;
+        for (key, value) in changes {
+            match current.get_mut(&key) {
+                Some(slot) => *slot = value,
+                None => return Err(AgentError::Config(format!("unknown tool setting `{key}`"))),
+            }
+        }
+        config.tools = serde_json::from_value(current).map_err(|e| AgentError::Config(format!("invalid tool setting: {e}")))?;
+        self.save_config(&config);
+        Ok(())
+    }
+
     /// Safe catalog of providers and key configuration state (never exposes raw keys).
     pub async fn providers_snapshot(&self) -> AgentEvent {
         let config = self.config.read().await;
@@ -504,6 +586,11 @@ impl AgentEngine {
     }
 
     /// Return the workspace directory path.
+    /// Sistem promptunun sonuna eklenecek kalıcı talimatlar.
+    pub async fn set_extra_instructions(&self, text: String) {
+        *self.extra_instructions.lock().unwrap_or_else(|e| e.into_inner()) = text;
+    }
+
     pub fn workspace(&self) -> &std::path::Path {
         &self.workspace
     }
@@ -1352,7 +1439,15 @@ impl AgentEngine {
         // searches past chats. Sub-agents still see the always-on memory.
         tools.unregister(crate::memory::TOOL);
         tools.unregister(crate::history::TOOL);
+        // Markdown tanımlı ajan: araç izin listesi ve talimatları uygulanır.
+        let def = crate::agents_md::find(&self.workspace, &info.name);
+        if let Some(allowed) = def.as_ref().and_then(|d| d.tools.clone()) {
+            tools.retain(|name| allowed.iter().any(|a| a == name) || name == "update_plan");
+        }
         let mut child = AgentEngine::new(self.workspace.clone(), config, provider, tools);
+        if let Some(def) = def {
+            *child.extra_instructions.lock().unwrap_or_else(|e| e.into_inner()) = def.instructions;
+        }
         child.permissions = Arc::clone(&self.permissions);
         child.subagents = Arc::clone(&self.subagents);
         child.agent_id = Some(info.id.clone());
@@ -1597,7 +1692,15 @@ impl AgentEngine {
                     (None, Some(_)) => crate::subagents::team_task().to_string(),
                     (None, None) => return Err(AgentError::Tool("agent_run requires `task` (or `room` with a room goal)".into())),
                 };
-                let (model, effort, context_window) = self.resolve_child_settings(str_arg("model"), effort, u64_arg("context_window")).await?;
+                // Markdown tanımı varsa modeli ve effort'u (verilmediyse) oradan al.
+                let def = str_arg("name").and_then(|n| crate::agents_md::find(&self.workspace, n));
+                let def_model = def.as_ref().and_then(|d| d.model.clone());
+                let effort = effort.or_else(|| {
+                    def.as_ref().and_then(|d| d.effort.as_deref()).and_then(|e| serde_json::from_value(serde_json::json!(e)).ok())
+                });
+                let (model, effort, context_window) = self
+                    .resolve_child_settings(str_arg("model").or(def_model.as_deref()), effort, u64_arg("context_window"))
+                    .await?;
                 let (token_budget, timeout) = self.allocate_for_child(u64_arg("token_budget"), timeout)?;
                 let info = hub
                     .create(crate::subagents::LaunchSpec {
@@ -1695,13 +1798,24 @@ impl AgentEngine {
         use crate::mcp::McpConfigFile;
         let mut manager = self.mcp.lock().await;
         let project_mcp = self.workspace.join(".codeagent").join("mcp.json");
-        let config = match AppConfig::home_dir() {
-            Ok(home) => McpConfigFile::merge_global_and_project(
-                &home.join(".codeagent").join("mcp.json"),
-                &project_mcp,
-            ),
-            Err(_) => McpConfigFile::load_from(&project_mcp),
+        // Güvenilmeyen projenin (depoyla gelen) MCP sunucuları başlatılmaz.
+        let use_project = crate::trust::is_trusted(&self.workspace) || !project_mcp.exists();
+        let config = match (AppConfig::home_dir(), use_project) {
+            (Ok(home), true) => McpConfigFile::merge_global_and_project(&home.join(".codeagent").join("mcp.json"), &project_mcp),
+            (Ok(home), false) => McpConfigFile::load_from(&home.join(".codeagent").join("mcp.json")),
+            (Err(_), true) => McpConfigFile::load_from(&project_mcp),
+            (Err(_), false) => Ok(McpConfigFile { servers: Vec::new() }),
         };
+        // Bağlı hesaplar elle eklenen sunuculara eklenir; aynı ad varsa kullanıcınınki kalır.
+        let connectors = self.connectors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let config = config.map(|mut file| {
+            for c in connectors {
+                if !file.servers.iter().any(|s| s.name == c.name) {
+                    file.servers.push(c);
+                }
+            }
+            file
+        });
         manager.sync(config.unwrap_or_else(|err| {
             self.emit_error(format!("Cannot load MCP settings: {err}"));
             McpConfigFile { servers: Vec::new() }
@@ -1934,7 +2048,9 @@ impl AgentEngine {
             if let Some(parent) = abs.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&abs, md.as_bytes())?;
+            let is_html = rel.to_ascii_lowercase().ends_with(".html") || rel.to_ascii_lowercase().ends_with(".htm");
+            let body = if is_html { export_html(&title, &chat) } else { md.clone() };
+            std::fs::write(&abs, body.as_bytes())?;
             Some(rel.to_string())
         } else {
             None
@@ -2025,12 +2141,28 @@ impl AgentEngine {
             // `@path` mentions attach file contents and relevant long-term
             // memory is recalled, both for the model only (display strips them).
             let mut content = crate::mentions::expand(&self.workspace, user_text);
+            let hooks = crate::hooks::Hooks::load(&self.workspace);
+            if !hooks.is_empty() {
+                let hook = hooks.run(&self.workspace, "UserPromptSubmit", None, serde_json::json!({ "prompt": user_text })).await;
+                self.report_hook_warnings(&hook);
+                if let Some(reason) = hook.blocked {
+                    return Err(AgentError::Config(format!("prompt blocked by hook: {reason}")));
+                }
+                for ctx in hook.context {
+                    content.push_str(&format!("\n\n<hook_context>\n{ctx}\n</hook_context>"));
+                }
+            }
             if self.agent_id.is_none() {
                 if let Some(recalled) = self.memory.recall(user_text) {
                     content.push_str(&recalled);
                 }
             }
-            messages.push(AgentMessage::user(content));
+            // `[Image: yol]` işaretleri (yapıştırılan ekran görüntüsü, -i, @resim) eke dönüşür.
+            let (images, problems) = crate::tools::media::attachments_from_text(&self.workspace, user_text);
+            for problem in problems {
+                content.push_str(&format!("\n[image could not be attached: {problem}]"));
+            }
+            messages.push(AgentMessage::user_with_images(content, images));
             self.focus.lock().unwrap_or_else(|e| e.into_inner()).new_turn();
             let prompt_preview: String = user_text
                 .lines()
@@ -2069,6 +2201,7 @@ impl AgentEngine {
             }
         }
         let mut used_tools = false;
+        let mut stop_hook_rounds = 0u8;
         let mut plan_reminded = false;
         for _round in 0..self.max_rounds {
             if *cancel_rx.borrow() {
@@ -2117,6 +2250,22 @@ impl AgentEngine {
                         });
                     }
                     continue;
+                }
+
+                // Hook: tur bitmeden "devam et" diyebilir (sonsuz döngüye karşı en fazla 3 kez).
+                if stop_hook_rounds < 3 {
+                    let hooks = crate::hooks::Hooks::load(&self.workspace);
+                    if !hooks.is_empty() {
+                        let event = if self.agent_id.is_some() { "SubagentStop" } else { "Stop" };
+                        let payload = serde_json::json!({ "last_assistant_message": reply.content, "stop_hook_active": stop_hook_rounds > 0 });
+                        let hook = hooks.run(&self.workspace, event, None, payload).await;
+                        self.report_hook_warnings(&hook);
+                        if let Some(reason) = hook.blocked {
+                            stop_hook_rounds += 1;
+                            self.messages.write().await.push(AgentMessage::steering(format!("[Stop hook] {reason}")));
+                            continue;
+                        }
+                    }
                 }
 
                 // Focus mode: the task contract decides when the turn may end.
@@ -2174,6 +2323,7 @@ impl AgentEngine {
                     completion_tokens: effective_out,
                     tokens_per_sec,
                 });
+                self.notify_turn_complete(turn_id, &reply.content).await;
                 return Ok(reply.content);
             }
 
@@ -2252,19 +2402,15 @@ impl AgentEngine {
                     let results = futures_util::future::join_all(futs).await;
                     for (call, res) in slice.iter().zip(results) {
                         let outcome = res?;
-                        self.messages
-                            .write()
-                            .await
-                            .push(AgentMessage::tool_result(&call.id, &outcome.output));
+                        let msg = self.tool_message(call, &outcome);
+                        self.messages.write().await.push(msg);
                     }
                     idx += batch_len;
                 } else {
                     let call = &reply.tool_calls[idx];
                     let outcome = self.execute_tool_call(turn_id, call, &mut cancel_rx).await?;
-                    self.messages
-                        .write()
-                        .await
-                        .push(AgentMessage::tool_result(&call.id, &outcome.output));
+                    let msg = self.tool_message(call, &outcome);
+                    self.messages.write().await.push(msg);
                     idx += 1;
                 }
             }
@@ -2308,7 +2454,8 @@ impl AgentEngine {
     fn system_prompt(&self, config: &AppConfig, tools: &ToolRegistry, recent_chats: &str) -> String {
         let specs = tools.specs();
         let mcp_servers = crate::prompt::mcp_servers(specs.iter().map(|s| s.name.as_str()));
-        crate::prompt::build(&crate::prompt::PromptContext {
+        let extra = self.extra_instructions.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let base = crate::prompt::build(&crate::prompt::PromptContext {
             workspace: &self.workspace,
             model: &config.active_model,
             mode: config.agent_mode,
@@ -2319,7 +2466,14 @@ impl AgentEngine {
             memory: &self.memory.always_on(),
             recent_chats,
             focus: self.focus.lock().unwrap_or_else(|e| e.into_inner()).kind(),
-        })
+        });
+        let agents = if self.agent_id.is_none() { crate::agents_md::prompt_section(&self.workspace) } else { String::new() };
+        let base = if agents.is_empty() { base } else { format!("{base}\n\n{agents}") };
+        if extra.trim().is_empty() {
+            base
+        } else {
+            format!("{base}\n\n<additional_instructions>\n{}\n</additional_instructions>", extra.trim())
+        }
     }
 
     fn enabled_skills_summary(&self) -> String {
@@ -2349,22 +2503,26 @@ impl AgentEngine {
             .find_model(&config.active_model)
             .map(|m| u32::try_from(m.max_output_tokens).unwrap_or(u32::MAX))
             .unwrap_or(4096);
-        let specs = if config.agent_mode == AgentMode::Plan {
-            tools
-                .specs()
-                .into_iter()
-                .filter(|s| {
-                    tools
-                        .get(&s.name)
-                        .map(|t| !t.is_mutating())
-                        .unwrap_or(false)
-                })
-                .collect()
-        } else {
-            tools.specs()
-        };
+        let hidden = crate::tools::hidden_edit_tools(&config.active_model, &config.tools.edit_tool);
+        let vision = crate::tools::media::model_supports_vision(&config.active_model);
+        let plan_mode = config.agent_mode == AgentMode::Plan;
+        let specs: Vec<_> = tools
+            .specs()
+            .into_iter()
+            .filter(|s| !hidden.contains(&s.name.as_str()))
+            .filter(|s| vision || s.name != "view_image")
+            .filter(|s| config.tools.web_search != "off" || s.name != "web_search")
+            .filter(|s| !plan_mode || tools.get(&s.name).is_some_and(|t| !t.is_mutating()))
+            .collect();
         let system = self.system_prompt(&config, &tools, &recent_chats);
-        let sanitized_messages = sanitize_messages_for_provider(&messages, provider.kind());
+        let mut sanitized_messages = sanitize_messages_for_provider(&messages, provider.kind());
+        if !vision {
+            // Görsel göremeyen modele görsel yerine kısa bir not gider.
+            for m in sanitized_messages.iter_mut().filter(|m| !m.images.is_empty()) {
+                let names: Vec<String> = m.images.drain(..).map(|i| i.name).collect();
+                m.content.push_str(&format!("\n[{} image(s) omitted: the current model cannot see images: {}]", names.len(), names.join(", ")));
+            }
+        }
         let req = CompletionRequest {
             model: config.active_model.clone(),
             max_output_tokens,
@@ -2419,7 +2577,7 @@ impl AgentEngine {
                             if let Some(n) = delta.name.filter(|s| !s.is_empty()) { *name = n; }
                             if let Some(a) = delta.arguments {
                                 *size += a.len();
-                                if *size <= 256 * 1024 && matches!(name.as_str(), "write_file" | "edit_file") {
+                                if *size <= 256 * 1024 && crate::tools::is_edit_tool(name) {
                                     args.push_str(&a);
                                 }
                             }
@@ -2477,6 +2635,44 @@ impl AgentEngine {
         }
     }
 
+    /// Kullanıcının `tools.notify` komutunu (ör. masaüstü bildirimi) olay
+    /// JSON'u son argüman olacak şekilde arka planda çalıştırır.
+    async fn notify_turn_complete(&self, turn_id: &str, answer: &str) {
+        if self.agent_id.is_some() {
+            return;
+        }
+        let argv = self.config.read().await.tools.notify.clone();
+        let Some((program, rest)) = argv.split_first() else { return };
+        let payload = serde_json::json!({
+            "type": "agent-turn-complete",
+            "turn-id": turn_id,
+            "cwd": self.workspace.display().to_string(),
+            "last-assistant-message": answer.chars().take(1000).collect::<String>(),
+        });
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(rest).arg(payload.to_string()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait()).await;
+            });
+        }
+    }
+
+    fn report_hook_warnings(&self, outcome: &crate::hooks::HookOutcome) {
+        for warning in &outcome.warnings {
+            self.emit_error(warning.clone());
+        }
+    }
+
+    /// Araç sonucunun modele gidecek mesajı; view_image görselini ekler.
+    fn tool_message(&self, call: &ToolCall, outcome: &ToolOutcome) -> AgentMessage {
+        let mut msg = AgentMessage::tool_result(&call.id, &outcome.output);
+        if outcome.ok {
+            msg.images = crate::tools::media::result_images(&self.workspace, call);
+        }
+        msg
+    }
+
     /// Permission-check and execute one tool call, broadcasting events.
     async fn execute_tool_call(
         &self,
@@ -2527,14 +2723,32 @@ impl AgentEngine {
             }
         }
 
-        let is_file_edit = call.name == "write_file" || call.name == "edit_file";
+        // Hook: araç çalışmadan önce engelleyebilir veya izin sorusunu atlatabilir.
+        let hooks = crate::hooks::Hooks::load(&self.workspace);
+        let tool_input: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+        let pre = if hooks.is_empty() {
+            crate::hooks::HookOutcome::default()
+        } else {
+            let payload = serde_json::json!({ "tool_name": call.name, "tool_input": tool_input });
+            hooks.run(&self.workspace, "PreToolUse", Some(&call.name), payload).await
+        };
+        self.report_hook_warnings(&pre);
+        if let Some(reason) = &pre.blocked {
+            let outcome = ToolOutcome { ok: false, summary: "blocked by hook".into(), output: format!("Blocked by a PreToolUse hook: {reason}"), diff: None };
+            self.broadcast_tool_finished(turn_id, call, &outcome).await;
+            return Ok(outcome);
+        }
+
+        let is_file_edit = crate::tools::is_edit_tool(&call.name);
         let preview_diff = if is_file_edit && self.permissions.mode() == PermissionMode::Ask {
             self.preview_file_edit_diff(&call.name, &call.arguments)
         } else {
             None
         };
         let summary = format!("{} {}", call.name, call.arguments.chars().take(80).collect::<String>());
-        let permission_res = tokio::select! {
+        let permission_res = if pre.allowed && !crate::permissions::is_catastrophic(&call.arguments) {
+            Ok(true)
+        } else { tokio::select! {
             res = self.permissions.check_or_request(
                 &call.name,
                 tool.is_mutating(),
@@ -2548,7 +2762,7 @@ impl AgentEngine {
                 self.permissions.cancel_all_pending("cancelled");
                 return Err(AgentError::Cancelled);
             }
-        };
+        } };
         let allowed = match permission_res {
             Ok(allowed) => allowed,
             Err(e) => {
@@ -2573,14 +2787,10 @@ impl AgentEngine {
         } else {
             let args: serde_json::Value = serde_json::from_str(&call.arguments)
                 .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-            // Snapshot pre-mutation file state once per file per turn for safe /rewind.
-            let pending_snapshot = if is_file_edit {
-                args.get("path")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|p| self.capture_pre_edit_snapshot(p))
-            } else {
-                None
-            };
+            // Değişecek her dosyanın önceki hali (tur başına bir kez) /rewind için saklanır.
+            let edit_paths = crate::tools::edit_paths(&call.name, &args);
+            let pending_snapshots: Vec<FileSnapshot> =
+                edit_paths.iter().filter_map(|p| self.capture_pre_edit_snapshot(p)).collect();
             let ctx = ToolContext {
                 workspace: self.workspace.clone(),
                 turn_id: turn_id.to_string(),
@@ -2588,15 +2798,10 @@ impl AgentEngine {
                 events: self.events.clone(),
                 cancel: cancel_rx.clone(),
             };
-            // One editor per file across the agent team.
-            let claim = if is_file_edit {
-                args.get("path")
-                    .and_then(serde_json::Value::as_str)
-                    .map(|p| self.subagents.claim_file(self.agent_id.as_deref(), p))
-                    .unwrap_or(Ok(()))
-            } else {
-                Ok(())
-            };
+            // Ajan takımında her dosyayı aynı anda tek bir ajan düzenler.
+            let claim = edit_paths
+                .iter()
+                .try_for_each(|p| self.subagents.claim_file(self.agent_id.as_deref(), p));
             let result = if let Err(conflict) = claim {
                 Err(AgentError::Tool(conflict))
             } else if let Some(result) = self.run_engine_tool(&call.name, &args, &mut cancel_rx.clone()).await {
@@ -2614,10 +2819,10 @@ impl AgentEngine {
             };
             match result {
                 Ok(outcome) => {
-                    if outcome.ok {
-                        if let Some(snap) = pending_snapshot {
-                            let mut cps = self.checkpoints.write().await;
-                            if let Some(cp) = cps.last_mut() {
+                    if outcome.ok && !pending_snapshots.is_empty() {
+                        let mut cps = self.checkpoints.write().await;
+                        if let Some(cp) = cps.last_mut() {
+                            for snap in pending_snapshots {
                                 if !cp.snapshots.iter().any(|s| s.rel_path == snap.rel_path) {
                                     cp.snapshots.push(snap);
                                 }
@@ -2640,6 +2845,20 @@ impl AgentEngine {
             }
         };
         let mut outcome = outcome;
+        if !hooks.is_empty() {
+            let payload = serde_json::json!({
+                "tool_name": call.name, "tool_input": tool_input,
+                "tool_response": { "ok": outcome.ok, "summary": outcome.summary, "output": crate::tools::truncate_middle(&outcome.output, 8000) },
+            });
+            let post = hooks.run(&self.workspace, "PostToolUse", Some(&call.name), payload).await;
+            self.report_hook_warnings(&post);
+            for ctx in &post.context {
+                outcome.output.push_str(&format!("\n\n[hook] {ctx}"));
+            }
+            if let Some(reason) = post.blocked {
+                outcome.output.push_str(&format!("\n\n[hook feedback] {reason}"));
+            }
+        }
         if focus_mode {
             let hint = self.focus.lock().unwrap_or_else(|e| e.into_inner()).after_tool(&call.name, tool.is_mutating(), outcome.ok);
             if let Some(hint) = hint {
@@ -2982,40 +3201,12 @@ impl AgentEngine {
         Some(FileSnapshot { rel_path, before })
     }
 
-    /// Compute a bounded unified diff preview for `write_file`/`edit_file`
-    /// before requesting user approval so TUI & Web can display exact +/- lines.
+    /// Onay penceresi için değişikliklerin diff önizlemesi (diske yazmadan).
     fn preview_file_edit_diff(&self, tool_name: &str, raw_args: &str) -> Option<String> {
-        const MAX_PREVIEW_FILE: usize = 256 * 1024;
         const MAX_DIFF_CHARS: usize = 12 * 1024;
         let args: serde_json::Value = serde_json::from_str(raw_args).ok()?;
-        let path_raw = args.get("path").and_then(serde_json::Value::as_str)?;
-        let abs = resolve_workspace_path(&self.workspace, path_raw).ok()?;
-        let diff = match tool_name {
-            "write_file" => {
-                let new_content = args.get("content").and_then(serde_json::Value::as_str)?;
-                if new_content.len() > MAX_PREVIEW_FILE {
-                    return None;
-                }
-                let old = match std::fs::read_to_string(&abs) {
-                    Ok(s) if s.len() <= MAX_PREVIEW_FILE => s,
-                    Ok(_) => return None,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                    Err(_) => return None,
-                };
-                make_unified_diff(path_raw, &old, new_content)
-            }
-            "edit_file" => {
-                let old_text = args.get("old_text").and_then(serde_json::Value::as_str)?;
-                let new_text = args.get("new_text").and_then(serde_json::Value::as_str)?;
-                let current = std::fs::read_to_string(&abs).ok()?;
-                if current.len() > MAX_PREVIEW_FILE || current.matches(old_text).count() != 1 {
-                    return None;
-                }
-                let updated = current.replacen(old_text, new_text, 1);
-                make_unified_diff(path_raw, &current, &updated)
-            }
-            _ => return None,
-        };
+        let edits = crate::tools::plan_file_edits(&self.workspace, tool_name, &args)?.ok()?;
+        let diff: String = edits.iter().map(|e| e.diff()).collect();
         if diff.len() > MAX_DIFF_CHARS {
             let mut clipped: String = diff.chars().take(MAX_DIFF_CHARS).collect();
             clipped.push_str("\n... [diff preview truncated]\n");
@@ -3052,13 +3243,73 @@ fn to_chat_messages(messages: &[AgentMessage]) -> Vec<ChatMessage> {
         .collect()
 }
 
+/// Backend'in `/api/connectors/runtime` listesindeki bir bağlantı.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RuntimeConnector {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub url: String,
+}
+
+/// Bağlantı kimliğini MCP sunucu adına çevirir (araç adları `mcp__<ad>__…` olur).
+fn connector_server_name(id: &str) -> Option<String> {
+    let clean: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    (!clean.is_empty() && clean.len() <= 48).then_some(clean)
+}
+
+/// Paylaşmadan önce sırları gizler (API anahtarları, erişim belirteçleri).
+pub fn mask_secrets(text: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(sk-[A-Za-z0-9_\-]{16,}|sk-ant-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|nvapi-[A-Za-z0-9_\-]{20,}|Bearer\s+[A-Za-z0-9._\-]{20,})")
+            .expect("valid secret pattern")
+    });
+    re.replace_all(text, "[redacted]").into_owned()
+}
+
+/// Sohbeti tek dosyalık, dışa bağımlılığı olmayan bir HTML sayfasına çevirir.
+fn export_html(title: &str, chat: &[shared::ChatMessage]) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let mut body = String::new();
+    for m in chat {
+        let text = esc(&mask_secrets(crate::memory::visible(&m.content).trim()));
+        if text.is_empty() {
+            continue;
+        }
+        match m.role {
+            MessageRole::User => body.push_str(&format!("<section class=\"user\"><div class=\"who\">You</div><div class=\"txt\">{text}</div></section>\n")),
+            MessageRole::Assistant => body.push_str(&format!("<section class=\"ai\"><div class=\"who\">Aumory</div><div class=\"txt\">{text}</div></section>\n")),
+            MessageRole::Tool => {
+                let label = esc(m.tool_name.as_deref().unwrap_or("tool"));
+                let clipped: String = text.chars().take(4000).collect();
+                body.push_str(&format!("<details class=\"tool\"><summary>• {label}</summary><pre>{clipped}</pre></details>\n"));
+            }
+            MessageRole::System => {}
+        }
+    }
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{t}</title>\n<style>\n\
+         :root{{color-scheme:dark}}body{{margin:0;background:#111113;color:#e4e6ed;font:15px/1.6 system-ui,-apple-system,Segoe UI,sans-serif}}\n\
+         main{{max-width:820px;margin:0 auto;padding:40px 20px 80px}}h1{{font-size:22px;margin:0 0 28px}}\n\
+         section{{margin:0 0 22px}}.who{{font-size:12px;color:#8b90a0;margin-bottom:4px;text-transform:uppercase;letter-spacing:.06em}}\n\
+         .txt{{white-space:pre-wrap;overflow-wrap:anywhere}}.user .txt{{background:#1b1c20;border:1px solid #2b2b30;border-radius:10px;padding:10px 14px}}\n\
+         .tool{{margin:-10px 0 18px;color:#989dab;font-size:13px}}.tool summary{{cursor:pointer}}\n\
+         pre{{background:#08090c;border:1px solid #2b2b30;border-radius:8px;padding:10px 12px;overflow:auto;font:12px/1.5 ui-monospace,Consolas,monospace;color:#c9ccd4;white-space:pre-wrap}}\n\
+         footer{{color:#6b7080;font-size:12px;margin-top:40px}}\n</style></head>\n<body><main><h1>{t}</h1>\n{body}<footer>Exported from Aumory · secrets are redacted</footer></main></body></html>\n",
+        t = esc(title)
+    )
+}
+
 fn preview_tool_args(raw: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(serde_json::Value::Object(mut args)) => {
             args.retain(|key, _| {
                 matches!(
                     key.as_str(),
-                    "command" | "path" | "cwd" | "pattern" | "name" | "start_line" | "end_line"
+                    "command" | "cmd" | "path" | "cwd" | "workdir" | "pattern" | "glob" | "name" | "start_line" | "end_line"
+                        | "session_id" | "url"
                         | "action" | "kind" | "id" | "query" | "source"
                 )
             });
@@ -3105,17 +3356,12 @@ fn extract_file_ops(messages: &[AgentMessage]) -> (Vec<String>, Vec<String>) {
             let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
                 continue;
             };
-            let Some(path) = args.get("path").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            match call.name.as_str() {
-                "read_file" => {
+            if crate::tools::is_edit_tool(&call.name) {
+                modified.extend(crate::tools::edit_paths(&call.name, &args));
+            } else if call.name == "read_file" {
+                if let Some(path) = args.get("path").and_then(serde_json::Value::as_str) {
                     read.insert(path.to_string());
                 }
-                "write_file" | "edit_file" => {
-                    modified.insert(path.to_string());
-                }
-                _ => {}
             }
         }
     }
@@ -3144,7 +3390,7 @@ fn format_file_ops(read_files: &[String], modified_files: &[String]) -> String {
 
 /// Preview generated text only. Count committed changes separately from the diff.
 fn file_draft(name: &str, args: &str) -> Option<String> {
-    let field = match name { "write_file" => "content", "edit_file" => "new_text", _ => return None };
+    let field = match name { "write_file" => "content", "edit_file" => "new_text", "apply_patch" => "patch", _ => return None };
     if args.is_empty() { return None; }
     let value: serde_json::Value = serde_json::from_str(args)
         .or_else(|_| serde_json::from_str(&format!("{args}\"}}")))
@@ -3152,7 +3398,7 @@ fn file_draft(name: &str, args: &str) -> Option<String> {
     let text = value[field].as_str()?;
     let path = value["path"].as_str().unwrap_or("file");
     let n = text.lines().count();
-    let tail = text.lines().skip(n.saturating_sub(6))
+    let tail = text.lines().skip(n.saturating_sub(14))
         .map(|line| line.chars().take(160).collect::<String>()).collect::<Vec<_>>().join("\n");
     Some(format!("Draft  {path}  ({n} lines)\n{tail}"))
 }
@@ -3267,6 +3513,15 @@ fn build_local_compaction_summary(
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod export_tests {
+    #[test]
+    fn secrets_are_masked() {
+        let out = super::mask_secrets("key sk-abcdefghijklmnopqrstuvwx and ghp_abcdefghijklmnopqrstuvwxyz123 ok");
+        assert_eq!(out, "key [redacted] and [redacted] ok");
+    }
 }
 
 #[cfg(test)]

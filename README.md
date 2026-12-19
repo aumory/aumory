@@ -50,6 +50,14 @@ The installer puts a single binary in `~/.aumory/bin` and adds it to your `PATH`
 | `/rewind` | Go back to an earlier turn and restore changed files |
 | `/compact`, `/context`, `/export` | Manage the context window and export the chat |
 | `/mcp`, `/skills` | Manage MCP servers and skills |
+| `/review`, `/diff`, `/status` | Review changes, show the git diff, show session status |
+| `/ps`, `/stop` | List or stop background processes the agent started |
+| `/copy`, `/trust`, `/hooks`, `/worktree` | Copy the last answer, trust the project, list hooks, open a worktree |
+| `Ctrl+V` | Paste a screenshot from the clipboard |
+
+Run tasks without the TUI: `aumory exec "fix the failing test" --full-auto`, `aumory -p "summarize"`,
+`aumory exec --json` for JSONL events, or `aumory exec --mode rpc` for a long-lived JSON protocol.
+`aumory update`, `aumory doctor` and `aumory trust` keep the install healthy.
 
 You can also ask the agent to install things for you, for example "connect this MCP server: https://example.com/mcp, token …" or "install this skill: https://github.com/owner/repo/tree/main/skills/pdf". It connects the server first and saves it only if it answers; tokens go to the key store, not to `mcp.json`. Skills from GitHub are installed with their scripts and references. Both ask for your approval and work right away.
 

@@ -23,11 +23,35 @@ pub fn auth_key(server: &str) -> String {
 }
 
 fn stored_headers(server: &str) -> Vec<(String, String)> {
-    crate::config::AuthStore::load()
+    let mut headers: Vec<(String, String)> = crate::config::AuthStore::load()
         .get(&auth_key(server))
         .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(raw).ok())
         .map(|map| map.into_iter().collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    headers.extend(runtime_headers(server));
+    headers
+}
+
+type HeaderMap = HashMap<String, Vec<(String, String)>>;
+
+fn runtime_header_map() -> &'static std::sync::RwLock<HeaderMap> {
+    static MAP: std::sync::OnceLock<std::sync::RwLock<HeaderMap>> = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+/// Yalnızca bellekte tutulan başlıklar (bağlı hesapların cihaz token'ı gibi).
+/// Diske, `mcp.json`'a veya anahtar deposuna hiç yazılmaz.
+pub fn set_runtime_headers(server: &str, headers: Vec<(String, String)>) {
+    let mut map = runtime_header_map().write().unwrap_or_else(|e| e.into_inner());
+    if headers.is_empty() {
+        map.remove(server);
+    } else {
+        map.insert(server.to_string(), headers);
+    }
+}
+
+fn runtime_headers(server: &str) -> Vec<(String, String)> {
+    runtime_header_map().read().unwrap_or_else(|e| e.into_inner()).get(server).cloned().unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------

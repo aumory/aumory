@@ -22,6 +22,28 @@ pub struct AgentMessage {
     /// True for mid-turn steering guidance injected inside an active turn.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_steering: bool,
+    /// Mesaja eklenmiş görseller (kullanıcı eki veya view_image sonucu).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Attachment>,
+}
+
+/// Base64 olarak taşınan görsel eki.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    #[serde(default)]
+    pub name: String,
+    pub mime: String,
+    pub data_b64: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+impl Attachment {
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, self.data_b64)
+    }
 }
 
 impl AgentMessage {
@@ -32,6 +54,7 @@ impl AgentMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             is_steering: false,
+            images: Vec::new(),
         }
     }
 
@@ -42,6 +65,7 @@ impl AgentMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             is_steering: false,
+            images: Vec::new(),
         }
     }
 
@@ -52,7 +76,13 @@ impl AgentMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             is_steering: true,
+            images: Vec::new(),
         }
+    }
+
+    /// Görselli kullanıcı mesajı.
+    pub fn user_with_images(content: impl Into<String>, images: Vec<Attachment>) -> Self {
+        Self { images, ..Self::user(content) }
     }
 
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -62,6 +92,7 @@ impl AgentMessage {
             tool_calls,
             tool_call_id: None,
             is_steering: false,
+            images: Vec::new(),
         }
     }
 
@@ -72,6 +103,7 @@ impl AgentMessage {
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
             is_steering: false,
+            images: Vec::new(),
         }
     }
 }

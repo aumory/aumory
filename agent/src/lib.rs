@@ -1,12 +1,16 @@
 //! Local coding agent library.
 
 pub mod account;
+pub mod agents_md;
 pub mod clipboard;
 pub mod config;
 pub mod engine;
 pub mod extensions;
 pub mod focus;
+pub mod git;
+pub mod headless;
 pub mod history;
+pub mod hooks;
 pub mod mcp;
 pub mod memory;
 pub mod mentions;
@@ -19,5 +23,7 @@ pub mod rooms;
 pub mod skills;
 pub mod subagents;
 pub mod tools;
+pub mod trust;
 pub mod tui;
 pub mod types;
+pub mod update;

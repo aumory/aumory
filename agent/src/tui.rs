@@ -1,4 +1,4 @@
-//! Graphite and off-white TUI inspired by OpenCode, Pi, and Codex:
+//! Graphite and off-white TUI:
 //! - Live provider model discovery (zero hardcoded cloud models)
 //! - Centered full-width searchable Connect -> Live Models -> Thinking modals
 //! - Concise, high-signal `/` command menu
@@ -141,10 +141,59 @@ pub enum SlashCommand {
     /// `/memory` lists; `/memory forget <id>` deletes one.
     Memory(Option<u32>),
     Export(Option<String>),
+    /// Çalışma ağacının git diff'i.
+    Diff,
+    /// Oturum, model, izin ve bağlam özeti.
+    Status,
+    /// Arka plan süreçleri; `/stop` hepsini kapatır.
+    Ps,
+    Stop,
+    /// Projeye güven (`/trust off` güveni kaldırır).
+    Trust(bool),
+    Hooks,
+    Doctor,
+    /// Son cevabı (veya `code` ile son kod bloğunu) panoya kopyala.
+    Copy(bool),
+    /// Yeni git worktree + dal aç.
+    Worktree(String),
     Usage(&'static str),
     Clear,
     Help,
     Quit,
+}
+
+/// Bir metindeki son ``` kod bloğunun içeriği.
+fn last_code_block(text: &str) -> Option<String> {
+    let last = text.split("```").skip(1).step_by(2).last()?;
+    let body = last.split_once('\n').map_or(last, |(_, b)| b);
+    Some(body.trim_end().to_string())
+}
+
+/// `/status` çıktısı.
+async fn status_report(engine: &Arc<AgentEngine>) -> String {
+    let cfg = engine.config_snapshot().await;
+    let ws = engine.workspace();
+    let files: Vec<String> = crate::prompt::instruction_files(ws)
+        .iter()
+        .map(|p| p.strip_prefix(ws).unwrap_or(p).display().to_string().replace('\\', "/"))
+        .collect();
+    let procs = crate::tools::process::list_sessions().iter().filter(|p| p.2).count();
+    let hooks = crate::hooks::Hooks::load(ws);
+    [
+        format!("• Aumory {}", env!("CARGO_PKG_VERSION")),
+        format!("  └ workspace   {}", ws.display()),
+        format!("    model       {} / {} (effort {:?})", cfg.active_provider, cfg.active_model, cfg.effort),
+        format!("    mode        {:?} · permissions {:?}", cfg.agent_mode, cfg.permission_mode),
+        format!("    vision      {}", if crate::tools::media::model_supports_vision(&cfg.active_model) { "yes" } else { "no" }),
+        format!("    edit tool   {}", if crate::tools::hidden_edit_tools(&cfg.active_model, &cfg.tools.edit_tool).contains(&"apply_patch") { "edit_file / multi_edit" } else { "apply_patch" }),
+        format!("    web search  {}", cfg.tools.web_search),
+        format!("    AGENTS.md   {}", if files.is_empty() { "none (run /init)".into() } else { files.join(", ") }),
+        format!("    trust       {}", if crate::trust::is_trusted(ws) { "trusted" } else { "untrusted" }),
+        format!("    hooks       {}", if hooks.is_empty() { "none".to_string() } else { "configured (/hooks)".into() }),
+        format!("    processes   {procs} running"),
+        "  Use /context for the live token breakdown.".to_string(),
+    ]
+    .join("\n")
 }
 
 pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -245,6 +294,18 @@ fn parse_for_edition(input: &str, google_only: bool) -> Option<SlashCommand> {
             }
         }
         "/context" | "/ctx" => Some(SlashCommand::Context),
+        "/diff" => Some(SlashCommand::Diff),
+        "/status" => Some(SlashCommand::Status),
+        "/ps" => Some(SlashCommand::Ps),
+        "/stop" => Some(SlashCommand::Stop),
+        "/trust" => Some(SlashCommand::Trust(!matches!(parts.get(1).copied(), Some("off" | "revoke" | "no")))),
+        "/hooks" => Some(SlashCommand::Hooks),
+        "/doctor" => Some(SlashCommand::Doctor),
+        "/copy" => Some(SlashCommand::Copy(parts.get(1) == Some(&"code"))),
+        "/worktree" => Some(match parts.get(1) {
+            Some(name) => SlashCommand::Worktree((*name).to_string()),
+            None => SlashCommand::Usage("Usage: /worktree <name>"),
+        }),
         "/agents" => Some(SlashCommand::Agents(parts[1..].iter().map(|s| (*s).to_string()).collect())),
         "/subagents" | "/team" => Some(SlashCommand::SubagentSettings),
         "/export" => Some(SlashCommand::Export(parts.get(1).map(|s| (*s).to_string()))),
@@ -367,6 +428,25 @@ pub fn format_tool_label(name: &str, args_preview: &str) -> (String, String) {
                 .unwrap_or(".");
             ("search".to_string(), format!("\"{pat}\" in {path}"))
         }
+        "grep" => {
+            let field = |k: &str| parsed.as_ref().and_then(|v| v.get(k).and_then(|s| s.as_str())).map(str::to_string);
+            let pat = field("pattern").unwrap_or_default();
+            let scope = field("glob").or_else(|| field("path")).unwrap_or_else(|| ".".into());
+            ("search".to_string(), format!("\"{pat}\" in {scope}"))
+        }
+        "glob" => ("find".into(), parsed.as_ref().and_then(|v| v["pattern"].as_str()).unwrap_or(args_preview).into()),
+        "multi_edit" | "apply_patch" => {
+            let path = parsed.as_ref().and_then(|v| v["path"].as_str()).unwrap_or("files");
+            ("edit".to_string(), path.to_string())
+        }
+        "exec_command" => {
+            let cmd = parsed.as_ref().and_then(|v| v["cmd"].as_str().or(v["command"].as_str())).unwrap_or(args_preview);
+            ("shell".to_string(), format!("$ {cmd}"))
+        }
+        "write_stdin" => ("stdin".into(), format!("session {}", parsed.as_ref().map(|v| v["session_id"].to_string()).unwrap_or_default())),
+        "web_fetch" => ("fetch".into(), parsed.as_ref().and_then(|v| v["url"].as_str()).unwrap_or(args_preview).into()),
+        "web_search" => ("websearch".into(), format!("\"{}\"", parsed.as_ref().and_then(|v| v["query"].as_str()).unwrap_or(args_preview))),
+        "view_image" => ("view".into(), parsed.as_ref().and_then(|v| v["path"].as_str()).unwrap_or(args_preview).into()),
         "read_skill" => ("skill".into(), parsed.as_ref().and_then(|a| a["name"].as_str()).unwrap_or_default().into()),
         n if n.starts_with("mcp__") => ("mcp".into(), n[5..].replace("__", " / ")),
         "update_plan" => ("plan".to_string(), "updating execution checklist".to_string()),
@@ -378,6 +458,34 @@ pub fn format_tool_label(name: &str, args_preview: &str) -> (String, String) {
         }
         other => (other.to_string(), args_preview.to_string()),
     }
+}
+
+/// Onay sorusunun başlığı.
+fn approval_question(tool: &str) -> &'static str {
+    match tool {
+        "run_shell" | "exec_command" | "write_stdin" => "Run this command?",
+        t if crate::tools::is_edit_tool(t) => "Make these edits?",
+        _ => "Allow this action?",
+    }
+}
+
+/// Numaralı onay seçenekleri ve kısayolları.
+fn approval_options(pending: &PendingApproval) -> [(String, &'static str); 3] {
+    let session = match crate::permissions::command_of(&pending.details) {
+        Some(cmd) if crate::permissions::SHELL_TOOLS.contains(&pending.tool_name.as_str()) => {
+            let prefixes: Vec<String> = crate::permissions::split_commands(&cmd)
+                .iter()
+                .map(|seg| crate::permissions::prefix_for(seg).join(" "))
+                .collect();
+            format!("Yes, and don't ask again for `{}` this session", prefixes.join("`, `"))
+        }
+        _ => format!("Yes, and don't ask again for {} this session", pending.tool_name),
+    };
+    [
+        ("Yes, proceed".to_string(), "y"),
+        (session, "a"),
+        ("No, tell the agent what to do differently".to_string(), "esc"),
+    ]
 }
 
 /// Readable one-line target for the approval banner (`$ command`, a path, ...).
@@ -467,7 +575,7 @@ pub enum TurnPhase {
     Tool(String),
 }
 
-/// Centered modals following OpenCode / Pi / Codex provider-first flow:
+/// Centered modals with a provider-first flow:
 /// Connect Company -> (API key if needed) -> Live-fetched Models -> Thinking Effort,
 /// plus interactive Skills & MCP managers.
 #[derive(Debug, Clone, PartialEq)]
@@ -583,6 +691,8 @@ pub struct TuiState {
     pub thinking_elapsed_secs: f64,
     pub first_token_at: Option<Instant>,
     pub pending_approval: Option<PendingApproval>,
+    /// Onay menüsünde seçili satır (0: evet, 1: oturumda sorma, 2: hayır).
+    pub approval_choice: usize,
     pub modal: Option<ActiveModal>,
     pub remote_online: bool,
     pub local_portal_url: Option<String>,
@@ -649,6 +759,7 @@ impl TuiState {
             thinking_elapsed_secs: 0.0,
             first_token_at: None,
             pending_approval: None,
+            approval_choice: 0,
             modal: None,
             remote_online: false,
             local_portal_url: None,
@@ -1202,6 +1313,8 @@ impl TuiState {
             AgentEvent::Notification { id, title, body } => {
                 self.push_system(notification_text(id, title, body));
             }
+            // Ayarlar olayı uzak istemciler içindir; terminalde /status kullanılır.
+            AgentEvent::AgentSettings { .. } => {}
             AgentEvent::ErrorEvent { message } => {
                 self.push_error(format!("error: {message}"));
             }
@@ -1368,6 +1481,8 @@ impl TuiState {
                 description: "Analyze the project and write AGENTS.md instructions".into(),
                 hint: "AGENTS.md".into(),
             },
+            PaletteItem { command: "/review".into(), description: "Review uncommitted changes (or: base <branch> | commit <sha>)".into(), hint: "P0-P3".into() },
+            PaletteItem { command: "/diff".into(), description: "Show git diff including untracked files".into(), hint: "git".into() },
             PaletteItem {
                 command: "/context".into(),
                 description: "Inspect live token breakdown across prompt, tools & turns".into(),
@@ -1490,6 +1605,20 @@ impl TuiState {
     }
 
     /// Insert arbitrary (possibly multi-line) pasted text without submitting.
+    /// Görsel eki işaretini imlecin olduğu yere ekler; motor gönderirken yükler.
+    pub fn attach_image(&mut self, path: &std::path::Path) {
+        let marker = format!("{}{}] ", crate::tools::media::IMAGE_MARKER, path.display());
+        self.input.insert_str(self.cursor, &marker);
+        self.cursor += marker.len();
+    }
+
+    /// Yapıştırılan metin tek bir görsel dosya yoluysa (sürükle-bırak) eke çevirir.
+    fn pasted_image_path(raw: &str) -> Option<std::path::PathBuf> {
+        let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+        let path = std::path::PathBuf::from(trimmed);
+        (!trimmed.contains('\n') && crate::tools::media::is_image_path(&path) && path.is_file()).then_some(path)
+    }
+
     pub fn paste_text(&mut self, raw: &str) {
         let normalized: String = raw
             .replace("\r\n", "\n")
@@ -1810,7 +1939,7 @@ fn parse_inline_md(line: &str, base: Style) -> Vec<Span<'static>> {
 }
 
 /// Render markdown assistant prose cleanly in the terminal (code fences, headings,
-/// bullet lists, inline code, bold) - inspired by OpenCode / Pi / Codex.
+/// bullet lists, inline code, bold).
 fn render_markdown_lines(text: &str, out: &mut Vec<Line<'static>>) {
     let mut in_code = false;
     let code_bg = Style::default().bg(BG_TOOL);
@@ -1880,6 +2009,31 @@ fn render_markdown_lines(text: &str, out: &mut Vec<Line<'static>>) {
 }
 
 /// Restores the terminal cleanly on drop, even on panic or error.
+/// Metni geçici dosyada kullanıcının editöründe açar, kaydedilen metni döner.
+fn edit_in_external_editor(initial: &str) -> Result<String, String> {
+    let path = std::env::temp_dir().join(format!("aumory-prompt-{}.md", std::process::id()));
+    std::fs::write(&path, initial).map_err(|e| e.to_string())?;
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .ok()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| if cfg!(windows) { "notepad".into() } else { "vi".into() });
+    // Editör komutu argüman içerebilir ("code --wait").
+    let mut parts = editor.split_whitespace();
+    let program = parts.next().unwrap_or("vi");
+    let status = std::process::Command::new(program)
+        .args(parts)
+        .arg(&path)
+        .status()
+        .map_err(|e| format!("cannot start editor `{editor}`: {e}"))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&path);
+    if !status.success() {
+        return Err(format!("editor `{editor}` exited with {status}"));
+    }
+    Ok(text)
+}
+
 struct TerminalGuard;
 
 impl Drop for TerminalGuard {
@@ -2062,12 +2216,29 @@ fn draw_welcome(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
 fn build_transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    for entry in &state.entries {
+    let mut idx = 0usize;
+    while idx < state.entries.len() {
+        let entry = &state.entries[idx];
+        idx += 1;
+        if let TranscriptEntry::Tool(card) = entry {
+            if is_exploration(card) && !state.expand_tools {
+                let group: Vec<&ToolCard> = state.entries[idx - 1..]
+                    .iter()
+                    .map_while(|e| match e {
+                        TranscriptEntry::Tool(c) if is_exploration(c) => Some(c),
+                        _ => None,
+                    })
+                    .collect();
+                render_explored(&group, &mut lines);
+                idx += group.len() - 1;
+                continue;
+            }
+        }
         match entry {
             TranscriptEntry::User(text) => {
                 for l in text.lines() {
                     lines.push(Line::from(vec![
-                        Span::styled(" ┃ ", Style::default().fg(ACCENT)),
+                        Span::styled("› ", Style::default().fg(ACCENT)),
                         Span::styled(
                             l.to_string(),
                             Style::default().fg(TEXT_MAIN).add_modifier(Modifier::BOLD),
@@ -2129,7 +2300,7 @@ fn build_transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
             }
             TranscriptEntry::System(text) => {
                 lines.push(Line::from(vec![
-                    Span::styled("  * ", Style::default().fg(TEXT_DIM)),
+                    Span::styled("• ", Style::default().fg(TEXT_DIM)),
                     Span::styled(text.clone(), Style::default().fg(TEXT_SUB)),
                 ]));
             }
@@ -2203,16 +2374,21 @@ fn build_transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
                 ]));
             }
             TurnPhase::PreparingTool(detail) => {
+                let head = detail.lines().next().unwrap_or_default();
+                // Dosya taslağı: "Draft  yol  (N lines)" → "• Writing yol (N lines)".
+                let label = head.strip_prefix("Draft").map(|r| format!("Writing {}", r.trim())).unwrap_or_else(|| head.to_string());
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {pulse} "), Style::default().fg(WARN_AMBER)),
-                    Span::styled(
-                        format!("{} ", detail.lines().next().unwrap_or_default()),
-                        Style::default().fg(WARN_AMBER),
-                    ),
+                    Span::styled(format!("{pulse} "), Style::default().fg(WARN_AMBER)),
+                    Span::styled(format!("{label} "), Style::default().fg(TEXT_MAIN).add_modifier(Modifier::BOLD)),
                     Span::styled(format!("({elapsed:.1}s)"), Style::default().fg(TEXT_DIM)),
                 ]));
-                for row in detail.lines().skip(1) {
-                    lines.push(Line::from(Span::styled(format!("  |  {row}"), Style::default().fg(TEXT_MAIN).bg(BG_TOOL))));
+                let rows: Vec<&str> = detail.lines().skip(1).collect();
+                for (i, row) in rows.iter().enumerate() {
+                    let rail = if i + 1 == rows.len() { "  └ " } else { "  │ " };
+                    lines.push(Line::from(vec![
+                        Span::styled(rail, Style::default().fg(TEXT_DIM)),
+                        Span::styled(row.to_string(), Style::default().fg(TEXT_SUB)),
+                    ]));
                 }
             }
             _ => {}
@@ -2233,86 +2409,188 @@ fn diff_counts(diff: &str) -> (usize, usize) {
     counts
 }
 
-fn render_tool_card_lines(card: &ToolCard, expanded: bool, lines: &mut Vec<Line<'static>>) {
-    let (status_glyph, status_color, rail_color) = match card.status {
-        ToolRunStatus::Running => ("running", WARN_AMBER, WARN_AMBER),
-        ToolRunStatus::Ok => ("ok", OK_SAGE, TOOL_RAIL),
-        ToolRunStatus::Failed => ("err", ERROR_RED, ERROR_RED),
-    };
-    let bg = Style::default().bg(BG_TOOL);
-
-    let mut head = vec![
-        Span::styled("  | ", bg.fg(rail_color)),
-        Span::styled(
-            format!("{:<6} ", card.verb),
-            bg.fg(WARN_AMBER).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(card.target.clone(), bg.fg(TEXT_MAIN)),
-        Span::styled("  ", bg),
-        Span::styled(format!("[{status_glyph}]"), bg.fg(status_color)),
-    ];
-    if card.changes != (0, 0) {
-        head.push(Span::styled(format!("  +{}", card.changes.0), bg.fg(OK_SAGE)));
-        head.push(Span::styled(format!("  -{}", card.changes.1), bg.fg(ERROR_RED)));
+/// Araç fiilinin transkriptte görünen hali (geçmiş zaman: iş bitti).
+fn display_verb(verb: &str, running: bool) -> &'static str {
+    match (verb, running) {
+        ("shell", false) => "Ran",
+        ("shell", true) => "Running",
+        ("read", _) => "Read",
+        ("search", _) => "Search",
+        ("find", _) => "Find",
+        ("list", _) => "List",
+        ("edit" | "write", false) => "Edited",
+        ("edit" | "write", true) => "Editing",
+        ("fetch", false) => "Fetched",
+        ("fetch", true) => "Fetching",
+        ("websearch", false) => "Searched the web",
+        ("websearch", true) => "Searching the web",
+        ("view", _) => "Viewed",
+        ("stdin", _) => "Wrote to",
+        ("plan", _) => "Updated Plan",
+        ("skill", _) => "Skill",
+        ("mcp", _) => "Called",
+        ("agent", _) => "Agent",
+        ("memory", _) => "Memory",
+        _ => "",
     }
-    if let Some(ref sum) = card.summary {
-        if !sum.is_empty() && *sum != card.target {
-            head.push(Span::styled(format!("  {sum}"), bg.fg(TEXT_DIM)));
+}
+
+/// Okuma/arama gibi keşif adımları tek bir "Explored" bloğunda toplanır.
+fn is_exploration(card: &ToolCard) -> bool {
+    matches!(card.verb.as_str(), "read" | "search" | "find" | "list" | "view") && card.status != ToolRunStatus::Failed
+}
+
+fn bullet(card_status: ToolRunStatus) -> Span<'static> {
+    match card_status {
+        ToolRunStatus::Running => Span::styled("• ", Style::default().fg(WARN_AMBER)),
+        ToolRunStatus::Ok => Span::styled("• ", Style::default().fg(OK_SAGE)),
+        ToolRunStatus::Failed => Span::styled("• ", Style::default().fg(ERROR_RED)),
+    }
+}
+
+/// Ardışık keşif adımlarını `• Explored` altında listeler.
+fn render_explored(cards: &[&ToolCard], lines: &mut Vec<Line<'static>>) {
+    let running = cards.iter().any(|c| c.status == ToolRunStatus::Running);
+    lines.push(Line::from(vec![
+        bullet(if running { ToolRunStatus::Running } else { ToolRunStatus::Ok }),
+        Span::styled(if running { "Exploring" } else { "Explored" }, Style::default().fg(TEXT_MAIN).add_modifier(Modifier::BOLD)),
+    ]));
+    for (i, card) in cards.iter().enumerate() {
+        let rail = if i == 0 { "  └ " } else { "    " };
+        lines.push(Line::from(vec![
+            Span::styled(rail, Style::default().fg(TEXT_DIM)),
+            Span::styled(format!("{} ", display_verb(&card.verb, false)), Style::default().fg(ACCENT)),
+            Span::styled(card.target.clone(), Style::default().fg(TEXT_SUB)),
+        ]));
+    }
+    lines.push(Line::from(""));
+}
+
+/// Unified diff'i satır numaralı, renkli satırlara çevirir.
+fn render_numbered_diff(diff: &str, max_lines: usize, lines: &mut Vec<Line<'static>>) {
+    let (mut old_no, mut new_no) = (0usize, 0usize);
+    let mut shown = 0usize;
+    let mut hidden = 0usize;
+    let mut first_hunk = true;
+    // Dosya başlıkları için satır sayıları önceden sayılır.
+    let mut stats: Vec<(String, usize, usize)> = Vec::new();
+    for l in diff.lines() {
+        if let Some(path) = l.strip_prefix("+++ b/").or_else(|| l.strip_prefix("+++ ")) {
+            stats.push((path.to_string(), 0, 0));
+        } else if let Some(last) = stats.last_mut() {
+            if l.starts_with('+') { last.1 += 1 } else if l.starts_with('-') && !l.starts_with("---") { last.2 += 1 }
         }
+    }
+    let multi = stats.len() > 1;
+    let mut file_index = 0usize;
+    for l in diff.lines() {
+        if l.starts_with("--- ") {
+            continue;
+        }
+        if l.starts_with("+++ ") {
+            if multi {
+                let (path, a, d) = &stats[file_index.min(stats.len() - 1)];
+                lines.push(Line::from(vec![
+                    Span::styled("  └ ", Style::default().fg(TEXT_DIM)),
+                    Span::styled(path.clone(), Style::default().fg(TEXT_MAIN)),
+                    Span::styled(format!(" (+{a} -{d})"), Style::default().fg(TEXT_DIM)),
+                ]));
+            }
+            file_index += 1;
+            first_hunk = true;
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("@@") {
+            // @@ -a,b +c,d @@
+            let nums: Vec<usize> = rest
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|t| !t.is_empty())
+                .filter_map(|t| t.parse().ok())
+                .collect();
+            let plus_at = rest.find('+').unwrap_or(0);
+            old_no = nums.first().copied().unwrap_or(1);
+            new_no = rest[plus_at..].split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty()).and_then(|t| t.parse().ok()).unwrap_or(1);
+            if !first_hunk && shown < max_lines {
+                lines.push(Line::from(Span::styled("      ⋮", Style::default().fg(TEXT_DIM))));
+            }
+            first_hunk = false;
+            continue;
+        }
+        let (no, sign, color) = match l.chars().next() {
+            Some('+') => {
+                new_no += 1;
+                (new_no - 1, '+', OK_SAGE)
+            }
+            Some('-') => {
+                old_no += 1;
+                (old_no - 1, '-', ERROR_RED)
+            }
+            _ => {
+                old_no += 1;
+                new_no += 1;
+                (new_no - 1, ' ', TEXT_DIM)
+            }
+        };
+        if shown >= max_lines {
+            hidden += 1;
+            continue;
+        }
+        shown += 1;
+        lines.push(Line::from(vec![
+            Span::styled(format!("    {no:>4} "), Style::default().fg(TEXT_DIM)),
+            Span::styled(format!("{sign}{}", l.get(1..).unwrap_or("")), Style::default().fg(color)),
+        ]));
+    }
+    if hidden > 0 {
+        lines.push(Line::from(Span::styled(format!("    … +{hidden} lines (Ctrl+O to expand)"), Style::default().fg(TEXT_DIM))));
+    }
+}
+
+fn render_tool_card_lines(card: &ToolCard, expanded: bool, lines: &mut Vec<Line<'static>>) {
+    let running = card.status == ToolRunStatus::Running;
+    let verb = display_verb(&card.verb, running);
+    let target = card.target.strip_prefix("$ ").unwrap_or(&card.target).to_string();
+    let mut head = vec![bullet(card.status)];
+    if verb.is_empty() {
+        head.push(Span::styled(format!("{} ", card.verb), Style::default().fg(TEXT_MAIN).add_modifier(Modifier::BOLD)));
+    } else {
+        head.push(Span::styled(format!("{verb} "), Style::default().fg(TEXT_MAIN).add_modifier(Modifier::BOLD)));
+    }
+    // Çok dosyalı düzenlemede hedef yerine sonucun özeti daha anlamlı.
+    let edit_summary = card.summary.as_deref().filter(|s| card.verb == "edit" && target == "files" && !s.is_empty());
+    head.push(Span::styled(edit_summary.map_or(target.clone(), str::to_string), Style::default().fg(TEXT_SUB)));
+    if card.changes != (0, 0) && edit_summary.is_none() {
+        head.push(Span::styled(" (", Style::default().fg(TEXT_DIM)));
+        head.push(Span::styled(format!("+{}", card.changes.0), Style::default().fg(OK_SAGE)));
+        head.push(Span::styled(" ", Style::default()));
+        head.push(Span::styled(format!("-{}", card.changes.1), Style::default().fg(ERROR_RED)));
+        head.push(Span::styled(")", Style::default().fg(TEXT_DIM)));
     }
     lines.push(Line::from(head));
 
-    if !card.output.is_empty() {
-        let output: Vec<_> = card.output.lines().collect();
-        let total = output.len();
-        let max_show = if expanded { total } else { 8 };
-        let start = total.saturating_sub(max_show);
-        if start > 0 {
-            lines.push(Line::from(vec![
-                Span::styled("  | ", bg.fg(rail_color)),
-                Span::styled(
-                    format!("  ... ({start} earlier lines, Ctrl+O expand)"),
-                    bg.fg(TEXT_DIM).add_modifier(Modifier::ITALIC),
-                ),
-            ]));
-        }
-        for out_line in &output[start..] {
-            lines.push(Line::from(vec![
-                Span::styled("  | ", bg.fg(rail_color)),
-                Span::styled(format!("  {}", clean_output_line(out_line)), bg.fg(TEXT_SUB)),
-            ]));
-        }
-    }
-
     if let Some(ref diff) = card.diff {
-        let diff_lines: Vec<&str> = diff.lines().collect();
-        let max_diff = if expanded { diff_lines.len() } else { 14 };
-        for (index, dl) in diff_lines.iter().take(max_diff).enumerate() {
-            let color = if dl.starts_with('+') && index >= 2 {
-                OK_SAGE
-            } else if dl.starts_with('-') && index >= 2 {
-                ERROR_RED
-            } else if dl.starts_with("@@") {
-                THINK
-            } else {
-                TEXT_DIM
-            };
-            lines.push(Line::from(vec![
-                Span::styled("  | ", bg.fg(rail_color)),
-                Span::styled(format!("  {dl}"), bg.fg(color)),
-            ]));
+        render_numbered_diff(diff, if expanded { usize::MAX } else { 14 }, lines);
+    } else if !card.output.is_empty() {
+        let output: Vec<String> = card.output.lines().map(clean_output_line).filter(|l| !l.trim().is_empty()).collect();
+        let max_show = if expanded { output.len() } else { 4 };
+        let tail = output.len().saturating_sub(max_show);
+        // Baştan bir satır, sonra kırpılan kısım, sonra son satırlar.
+        let shown: Vec<(bool, String)> = if tail > 0 {
+            let mut v = vec![(false, output[0].clone()), (false, format!("… +{} lines (Ctrl+O to expand)", tail))];
+            v.extend(output[output.len() - (max_show - 1).max(1)..].iter().map(|l| (false, l.clone())));
+            v
+        } else {
+            output.iter().map(|l| (false, l.clone())).collect()
+        };
+        let n = shown.len();
+        for (i, (_, text)) in shown.into_iter().enumerate() {
+            let rail = if i + 1 == n { "  └ " } else { "  │ " };
+            let color = if card.status == ToolRunStatus::Failed && i + 1 == n { ERROR_RED } else { TEXT_SUB };
+            lines.push(Line::from(vec![Span::styled(rail, Style::default().fg(TEXT_DIM)), Span::styled(text, Style::default().fg(color))]));
         }
-        if diff_lines.len() > max_diff {
-            lines.push(Line::from(vec![
-                Span::styled("  | ", bg.fg(rail_color)),
-                Span::styled(
-                    format!("  ... ({} more diff lines, Ctrl+O expand)", diff_lines.len() - max_diff),
-                    bg.fg(TEXT_DIM),
-                ),
-            ]));
-        }
+    } else if let Some(sum) = card.summary.as_deref().filter(|s| !s.is_empty() && *s != card.target && card.status == ToolRunStatus::Failed) {
+        lines.push(Line::from(vec![Span::styled("  └ ", Style::default().fg(TEXT_DIM)), Span::styled(sum.to_string(), Style::default().fg(ERROR_RED))]));
     }
-
     lines.push(Line::from(""));
 }
 
@@ -2347,7 +2625,7 @@ fn build_live_status_title(state: &TuiState) -> Option<Line<'static>> {
             let live_tps = est_tok as f64 / gen_s;
             (
                 "Thinking",
-                format!("{elapsed:.1}s | ~{est_tok} tok | {live_tps:.0} tok/s  (Esc stop)"),
+                format!("{elapsed:.1}s | ~{est_tok} tok | {live_tps:.0} tok/s  · esc to interrupt"),
                 THINK,
             )
         }
@@ -2361,23 +2639,23 @@ fn build_live_status_title(state: &TuiState) -> Option<Line<'static>> {
             let live_tps = est_tok as f64 / gen_s;
             (
                 "Responding",
-                format!("{elapsed:.1}s | {live_tps:.0} tok/s  (Esc stop)"),
+                format!("{elapsed:.1}s | {live_tps:.0} tok/s  · esc to interrupt"),
                 ACCENT,
             )
         }
         TurnPhase::PreparingTool(detail) => (
             "Preparing",
-            format!("{} | {elapsed:.1}s  (Esc stop)", detail.lines().next().unwrap_or_default()),
+            format!("{} | {elapsed:.1}s  · esc to interrupt", detail.lines().next().unwrap_or_default()),
             WARN_AMBER,
         ),
         TurnPhase::Tool(verb) => (
             "Running tool",
-            format!("{verb} | {elapsed:.1}s  (Esc stop)"),
+            format!("{verb} | {elapsed:.1}s  · esc to interrupt"),
             WARN_AMBER,
         ),
         TurnPhase::Connecting | TurnPhase::Idle => (
             "Working",
-            format!("{elapsed:.1}s  (Esc stop)"),
+            format!("{elapsed:.1}s  · esc to interrupt"),
             TEXT_SUB,
         ),
     };
@@ -2402,7 +2680,7 @@ fn draw_ui<B: ratatui::backend::Backend>(
     } else {
         Vec::new()
     };
-    let approval_height: u16 = if state.pending_approval.is_some() { 3 } else { 0 };
+    let approval_height: u16 = if state.pending_approval.is_some() { 6 } else { 0 };
     let plan_height: u16 = if state.plan.is_empty() {
         0
     } else if state.show_plan_expanded {
@@ -2526,35 +2804,25 @@ fn draw_ui<B: ratatui::backend::Backend>(
 
         // 3. Inline Approval Banner (if active)
         if let Some(pending) = &state.pending_approval {
-            let badge = format!(" APPROVE {} ", pending.tool_name);
-            const OPTIONS: &str = "[y] Once  [a] Session  [n] Deny";
-            let room = (chunks[2].width as usize)
-                .saturating_sub(Span::raw(badge.as_str()).width() + Span::raw(OPTIONS).width() + 3);
-            let what = fit_width(&approval_target(&pending.tool_name, &pending.summary, &pending.details), room);
-            let approval = Paragraph::new(Line::from(vec![
-                Span::styled(
-                    badge,
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(WARN_AMBER)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!(" {what}  "), Style::default().fg(TEXT_MAIN)),
-                Span::styled("[y] Once  ", Style::default().fg(OK_SAGE).add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    "[a] Session  ",
-                    Style::default().fg(WARN_AMBER).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "[n] Deny",
-                    Style::default().fg(ERROR_RED).add_modifier(Modifier::BOLD),
-                ),
-            ]))
-            .block(
-                Block::default()
-                    .borders(Borders::TOP | Borders::BOTTOM)
-                    .border_style(Style::default().fg(WARN_AMBER)),
-            );
+            let width = chunks[2].width as usize;
+            let question = approval_question(&pending.tool_name);
+            let what = fit_width(&approval_target(&pending.tool_name, &pending.summary, &pending.details), width.saturating_sub(question.len() + 4));
+            let options = approval_options(pending);
+            let mut rows = vec![Line::from(vec![
+                Span::styled(format!(" {question} "), Style::default().fg(TEXT_MAIN).add_modifier(Modifier::BOLD)),
+                Span::styled(what, Style::default().fg(WARN_AMBER)),
+            ])];
+            for (i, (label, key)) in options.iter().enumerate() {
+                let selected = i == state.approval_choice.min(options.len() - 1);
+                let style = if selected { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().fg(TEXT_SUB) };
+                rows.push(Line::from(vec![
+                    Span::styled(if selected { " › " } else { "   " }, Style::default().fg(ACCENT)),
+                    Span::styled(format!("{}. {}", i + 1, fit_width(label, width.saturating_sub(12))), style),
+                    Span::styled(format!(" ({key})"), Style::default().fg(TEXT_DIM)),
+                ]));
+            }
+            rows.push(Line::from(Span::styled(" ↑/↓ choose · enter confirm · esc deny", Style::default().fg(TEXT_DIM))));
+            let approval = Paragraph::new(rows).block(Block::default().borders(Borders::TOP).border_style(Style::default().fg(WARN_AMBER)));
             frame.render_widget(approval, chunks[2]);
         }
 
@@ -5286,7 +5554,16 @@ pub async fn run_tui(
             match next_event {
                 Event::Paste(data) => {
                     if !handle_modal_paste(&mut state, &data) {
-                        state.paste_text(&data);
+                        if let Some(path) = TuiState::pasted_image_path(&data) {
+                            state.attach_image(&path);
+                        } else if data.trim().is_empty() {
+                            // Panoda yalnızca görsel varsa terminal boş metin yapıştırır.
+                            if let Some(path) = crate::clipboard::paste_image() {
+                                state.attach_image(&path);
+                            }
+                        } else {
+                            state.paste_text(&data);
+                        }
                     }
                 }
                 Event::Mouse(m) => match m.kind {
@@ -5351,6 +5628,36 @@ pub async fn run_tui(
 
                     if state.modal.is_some() {
                         handle_modal_key(key, &mut state, &engine, &mcp_path, &skills_dir).await;
+                        continue;
+                    }
+
+                    // Ctrl+G: mesajı harici editörde yaz ($VISUAL / $EDITOR, Windows'ta Notepad).
+                    if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                        let draft = state.input.clone();
+                        let mut out = io::stdout();
+                        let _ = disable_raw_mode();
+                        let _ = out.execute(DisableMouseCapture);
+                        let _ = out.execute(LeaveAlternateScreen);
+                        let edited = edit_in_external_editor(&draft);
+                        let _ = enable_raw_mode();
+                        let _ = out.execute(EnterAlternateScreen);
+                        let _ = out.execute(EnableMouseCapture);
+                        let _ = terminal.clear();
+                        match edited {
+                            Ok(text) => state.set_input(text.trim_end().to_string()),
+                            Err(e) => state.push_error(e),
+                        }
+                        continue;
+                    }
+
+                    // Ctrl+V / Alt+V: panodaki görseli ekle (terminal metin yapıştırmadıysa).
+                    if key.code == KeyCode::Char('v')
+                        && (key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT))
+                    {
+                        match crate::clipboard::paste_image() {
+                            Some(path) => state.attach_image(&path),
+                            None => state.toast = Some(("Panoda görsel yok".into(), Instant::now())),
+                        }
                         continue;
                     }
 
@@ -5434,7 +5741,28 @@ pub async fn run_tui(
                     }
 
                     // A newly arrived approval must not consume letters typed into a draft.
-                    if let Some(pending) = state.pending_approval.as_ref().filter(|_| state.input.is_empty()) {
+                    if let Some(pending) = state.pending_approval.clone().filter(|_| state.input.is_empty()) {
+                        let choice = match key.code {
+                            KeyCode::Up => {
+                                state.approval_choice = state.approval_choice.saturating_sub(1);
+                                continue;
+                            }
+                            KeyCode::Down => {
+                                state.approval_choice = (state.approval_choice + 1).min(2);
+                                continue;
+                            }
+                            KeyCode::Enter => Some(state.approval_choice),
+                            KeyCode::Char('1') => Some(0),
+                            KeyCode::Char('2') => Some(1),
+                            KeyCode::Char('3') | KeyCode::Esc => Some(2),
+                            _ => None,
+                        };
+                        if let Some(choice) = choice {
+                            let decision = [ApprovalDecision::ApproveOnce, ApprovalDecision::ApproveForSession, ApprovalDecision::Deny][choice.min(2)];
+                            engine.permissions().resolve(&pending.request_id, decision, "tui");
+                            state.approval_choice = 0;
+                            continue;
+                        }
                         match key.code {
                             KeyCode::Char('y') | KeyCode::Char('Y') => {
                                 engine.permissions().resolve(
@@ -5760,6 +6088,65 @@ async fn execute_tui_slash(
         SlashCommand::Context => {
             let _ = engine.inspect_context().await;
         }
+        SlashCommand::Diff => match crate::git::working_diff(engine.workspace()) {
+            Ok(diff) if diff.trim().is_empty() => state.push_system("No changes."),
+            Ok(diff) => {
+                let files = crate::git::diff_summary(&diff);
+                state.push_system(format!("• Changes in {} file(s)\n  └ {}", files.len(), files.join("\n    ")));
+                let lines: Vec<&str> = diff.lines().collect();
+                let shown = lines.iter().take(400).copied().collect::<Vec<_>>().join("\n");
+                let more = if lines.len() > 400 { format!("\n… {} more lines (git diff to see all)", lines.len() - 400) } else { String::new() };
+                state.push_system(format!("{shown}{more}"));
+            }
+            Err(e) => state.push_error(e),
+        },
+        SlashCommand::Status => state.push_system(status_report(engine).await),
+        SlashCommand::Ps => {
+            let procs = crate::tools::process::list_sessions();
+            if procs.is_empty() {
+                state.push_system("No background processes.");
+            }
+            for (id, cmd, running, secs) in procs {
+                state.push_system(format!("#{id} {} {secs}s  {cmd}", if running { "running" } else { "exited" }));
+            }
+        }
+        SlashCommand::Stop => {
+            let n = crate::tools::process::stop_all().await;
+            state.push_system(format!("Stopped {n} background process(es)."));
+        }
+        SlashCommand::Trust(on) => match crate::trust::set(engine.workspace(), on) {
+            Ok(()) => state.push_system(if on {
+                "Project trusted: its hooks, custom tools and MCP servers are enabled (restart to load custom tools)."
+            } else {
+                "Project untrusted: its hooks, custom tools and MCP servers are disabled."
+            }),
+            Err(e) => state.push_error(e),
+        },
+        SlashCommand::Hooks => state.push_system(crate::hooks::Hooks::load(engine.workspace()).describe()),
+        SlashCommand::Doctor => state.push_system(crate::update::doctor(engine.workspace()).await),
+        SlashCommand::Copy(code_only) => {
+            let last = state.entries.iter().rev().find_map(|e| match e {
+                TranscriptEntry::Assistant(text) if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            });
+            let text = match (last, code_only) {
+                (Some(t), true) => last_code_block(&t),
+                (t, _) => t,
+            };
+            match text {
+                Some(t) if crate::clipboard::copy(&t) => state.toast = Some((format!("Kopyalandı · {} karakter", t.chars().count()), Instant::now())),
+                Some(_) => state.push_error("Could not access the clipboard."),
+                None => state.push_system("Nothing to copy yet."),
+            }
+        }
+        SlashCommand::Worktree(name) => match crate::git::add_worktree(engine.workspace(), &name) {
+            Ok(path) => state.push_system(format!(
+                "Created worktree {} on branch aumory/{name}. Open it with: aumory run --workspace \"{}\"",
+                path.display(),
+                path.display()
+            )),
+            Err(e) => state.push_error(e),
+        },
         SlashCommand::Agents(args) => agents_command(state, engine, &args).await,
         SlashCommand::FocusClear => {
             engine.clear_focus().await;
@@ -5809,7 +6196,7 @@ async fn execute_tui_slash(
         SlashCommand::Quit => return true,
         SlashCommand::Help => {
             state.push_system(
-                "Commands: !cmd / !!cmd (inline shell), /context, /export [file], /new, /chat, /fork [N], /rewind [N] [--keep-files], /steer <text> (Alt+S), Alt+X (stash), @file, /connect (Ctrl+P), /model (Ctrl+M), /effort (Shift+Tab), /mode, /plan (Alt+M), /compact [auto|manual], /models, /mcp, /skills, /pair, /clear, /quit",
+                "Commands: Ctrl+G (editor), Ctrl+V (image), !cmd / !!cmd (inline shell), /review, /diff, /status, /ps, /stop, /copy, /trust, /hooks, /worktree, /doctor, /context, /export [file], /new, /chat, /fork [N], /rewind [N] [--keep-files], /steer <text> (Alt+S), Alt+X (stash), @file, /connect (Ctrl+P), /model (Ctrl+M), /effort (Shift+Tab), /mode, /plan (Alt+M), /compact [auto|manual], /models, /mcp, /skills, /pair, /clear, /quit",
             );
             state.push_system(if account::required() { "/notifications · /read ID" } else { "/login" });
         }
@@ -6241,6 +6628,42 @@ pub async fn run_plain_repl(engine: Arc<AgentEngine>) -> Result<(), AgentError> 
 mod tests {
     use super::*;
 
+    fn plain(lines: &[Line<'static>]) -> String {
+        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn transcript_uses_bullets_groups_exploration_and_numbers_diffs() {
+        let mut state = TuiState::new();
+        let card = |verb: &str, target: &str, status: ToolRunStatus| ToolCard {
+            call_id: target.into(),
+            verb: verb.into(),
+            target: target.into(),
+            status,
+            output: String::new(),
+            changes: (0, 0),
+            summary: None,
+            diff: None,
+        };
+        state.entries.push(TranscriptEntry::User("fix the total".into()));
+        state.entries.push(TranscriptEntry::Tool(card("read", "src/a.rs", ToolRunStatus::Ok)));
+        state.entries.push(TranscriptEntry::Tool(card("search", "\"round\" in src", ToolRunStatus::Ok)));
+        let mut shell = card("shell", "$ cargo test", ToolRunStatus::Ok);
+        shell.output = (1..=9).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        state.entries.push(TranscriptEntry::Tool(shell));
+        let mut edit = card("edit", "src/a.rs", ToolRunStatus::Ok);
+        edit.changes = (1, 1);
+        edit.diff = Some("--- a/src/a.rs\n+++ b/src/a.rs\n@@ -11,3 +11,3 @@\n ctx\n-old\n+new\n ctx2\n".into());
+        state.entries.push(TranscriptEntry::Tool(edit));
+        let text = plain(&build_transcript_lines(&state));
+        assert!(text.contains("› fix the total"), "{text}");
+        assert!(text.contains("• Explored\n  └ Read src/a.rs\n    Search \"round\" in src"), "{text}");
+        assert!(text.contains("• Ran cargo test\n  │ line 1\n  │ … +5 lines"), "{text}");
+        assert!(text.contains("  └ line 9"), "{text}");
+        assert!(text.contains("• Edited src/a.rs (+1 -1)"), "{text}");
+        assert!(text.contains("      12 -old") && text.contains("      12 +new"), "{text}");
+    }
+
     #[test]
     fn approval_banner_shows_readable_command_that_fits() {
         let details = r#"{"command":"Get-ChildItem \"C:\\Users\\me\\Desktop\\Folder\""}"#;
@@ -6442,7 +6865,7 @@ mod tests {
             draw_ui(&mut terminal, &mut state).expect("draws without panicking");
             let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
             if w >= 80 {
-                assert!(text.contains("[y] Once") && text.contains("[n] Deny"), "{w}x{h}:\n{text}");
+                assert!(text.contains("1. Yes, proceed") && text.contains("3. No, tell the agent"), "{w}x{h}:\n{text}");
                 assert!(text.contains("[Yapıştırılan metin #1 · 179 karakter]"), "{w}x{h}");
             }
         }

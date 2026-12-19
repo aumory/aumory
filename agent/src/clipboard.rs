@@ -18,6 +18,51 @@ pub fn copy(text: &str) -> bool {
     }
 }
 
+/// Panodaki görseli `~/.codeagent/attachments/` altına PNG olarak kaydeder.
+/// Panoda görsel yoksa veya okunamıyorsa `None` döner.
+pub fn paste_image() -> Option<std::path::PathBuf> {
+    let dir = crate::config::AppConfig::home_dir().ok()?.join(".codeagent").join("attachments");
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let path = dir.join(format!("paste-{stamp}.png"));
+    let target = path.to_string_lossy().into_owned();
+    let run = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+    };
+    if cfg!(windows) {
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $i = [Windows.Forms.Clipboard]::GetImage(); \
+             if ($i) {{ $i.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png) }}",
+            target.replace('\'', "''")
+        );
+        run("powershell.exe", &["-NoProfile", "-STA", "-Command", &script]);
+    } else if cfg!(target_os = "macos") {
+        let script = format!(
+            "try\nset d to the clipboard as «class PNGf»\nset f to open for access POSIX file \"{}\" with write permission\n\
+             write d to f\nclose access f\nend try",
+            target.replace('"', "\\\"")
+        );
+        run("osascript", &["-e", &script]);
+    } else {
+        let bytes = run("wl-paste", &["--no-newline", "--type", "image/png"])
+            .filter(|o| o.status.success() && !o.stdout.is_empty())
+            .or_else(|| run("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]).filter(|o| o.status.success()))
+            .map(|o| o.stdout)?;
+        std::fs::write(&path, bytes).ok()?;
+    }
+    let ok = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false)
+        && crate::tools::media::load_image(&path).is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&path);
+    }
+    ok.then_some(path)
+}
+
 #[cfg_attr(windows, allow(dead_code))]
 fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
